@@ -207,7 +207,15 @@ class TradeExecutor:
         tick = self.mt5_module.symbol_info_tick(symbol)
         if tick is None:
             raise RuntimeError(f"No tick data available for symbol: {symbol}")
-        normalized_lot = normalize_lot_size(symbol_info, lot)
+        requested = float(lot)
+        if symbol_info is None:
+            raise RuntimeError(f"No contract specifications for symbol: {symbol}")
+        minimum = float(getattr(symbol_info, "volume_min", 0.0))
+        if not math.isfinite(requested) or requested <= 0.0 or not math.isfinite(minimum) or requested < minimum:
+            raise RuntimeError(f"Risk lot below broker minimum for symbol: {symbol}")
+        normalized_lot = normalize_lot_size(symbol_info, requested)
+        if not math.isfinite(normalized_lot) or normalized_lot <= 0.0 or normalized_lot > requested + 1e-10:
+            raise RuntimeError(f"Invalid normalized risk lot for symbol: {symbol}")
 
         filling_mode = resolve_filling_mode(self.mt5_module, symbol_info)
         request = build_strategy_order_request(

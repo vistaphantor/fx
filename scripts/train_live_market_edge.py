@@ -14,8 +14,11 @@ if str(ROOT) not in sys.path:
 
 from src.config import load_settings
 from src.mt4_bridge import Mt4BridgeModule
-from src.strategy.intelligence_pipeline import promote_candidate, walk_forward_report
+from src.strategy.intelligence_pipeline import walk_forward_report
 from src.strategy.local_edge_model import FEATURE_NAMES, save_model, train_local_edge_model
+
+
+CANDLE_DIRECTION_TARGET = "future_close_up_gross_v1"
 
 
 TIMEFRAME_FILES = {
@@ -45,6 +48,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-promotion-precision", type=float, default=0.55)
     parser.add_argument("--min-promotion-profit-factor", type=float, default=1.10)
     args = parser.parse_args(argv)
+    if args.promote:
+        parser.error(
+            "This trainer predicts gross candle direction, not the net outcome of a BUY/SELL setup. "
+            "Its artifact is research-only and cannot be promoted to the live trade gate."
+        )
+    if Path(args.candidate_model).resolve() == Path(args.live_model).resolve():
+        parser.error("The research candidate must not overwrite the live model path.")
 
     settings = load_settings()
     symbol = args.symbol or settings.mt4_chart_symbol or settings.trading_symbol
@@ -60,6 +70,8 @@ def main(argv: list[str] | None = None) -> int:
         "candles": len(candles),
         "rows": len(rows),
         "source": "mt4_live_broker_candles_only",
+        "target_kind": CANDLE_DIRECTION_TARGET,
+        "execution_eligible": False,
     }
     if len(rows) < 30:
         report["status"] = "insufficient_live_market_candles"
@@ -89,18 +101,8 @@ def main(argv: list[str] | None = None) -> int:
         learning_rate=args.learning_rate,
         threshold=candidate_threshold,
     )
-    save_model(model, args.candidate_model, candidate_report)
-
-    promotion = None
-    if args.promote:
-        promotion = promote_candidate(
-            candidate_path=args.candidate_model,
-            live_model_path=args.live_model,
-            walk_forward=walk_forward,
-            min_samples=args.min_promotion_samples,
-            min_precision=args.min_promotion_precision,
-            min_profit_factor=args.min_promotion_profit_factor,
-        )
+    model.target_kind = CANDLE_DIRECTION_TARGET
+    save_model(model, args.candidate_model, {**candidate_report, "target_kind": CANDLE_DIRECTION_TARGET})
 
     report.update(
         {
@@ -108,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
             "positive_rate": sum(float(row["label"]) for row in rows) / len(rows),
             "walk_forward": walk_forward,
             "candidate": candidate_report,
-            "promotion": promotion,
+            "promotion": {"promoted": False, "reason": "research_only_direction_target"},
         }
     )
     _write_report(args.report, report)

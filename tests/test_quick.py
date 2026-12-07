@@ -9,6 +9,7 @@ def _isolate_dashboard_cleanup(monkeypatch):
     import quick
 
     monkeypatch.setattr(quick, "clear_dashboard_state", lambda: None)
+    monkeypatch.setattr(quick, "start_dashboard", lambda: None)
 
 
 def _settings():
@@ -304,7 +305,7 @@ def test_quick_main_uses_mt4_fallback_when_mt5_terminal_missing(monkeypatch):
     assert ("executor", mt4_bridge) in events
     loop_event = [event for event in events if event[0] == "quick_loop"][0]
     assert loop_event[1]["mt5_module"] is mt4_bridge
-    assert ("shutdown",) not in events
+    assert ("shutdown",) in events
 
 
 def test_quick_main_exits_when_mt4_fallback_enabled_but_bridge_unavailable(monkeypatch):
@@ -337,7 +338,7 @@ def test_quick_main_exits_when_mt4_fallback_enabled_but_bridge_unavailable(monke
     monkeypatch.setattr(quick, "launch_mt4_fallback", lambda fallback_settings: events.append(("mt4_fallback", fallback_settings)) or None)
     monkeypatch.setattr(quick, "run_quick_scalp_loop", lambda **kwargs: events.append(("quick_loop", kwargs)))
 
-    assert quick.main() == 0
+    assert quick.main() == quick.BROKER_NOT_READY_EXIT
 
     fallback_event = [event for event in events if event[0] == "mt4_fallback"][0]
     assert fallback_event[1].mt4_fallback_enabled is True

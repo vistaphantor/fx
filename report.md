@@ -1,4 +1,6 @@
-# HFM Trading Bot Performance Analysis Report
+# HFM Trading Bot Performance Analysis Report (archived)
+
+> Historical analysis only. Its spread-only claim does not describe every current path, and its suggestions to relax filters or increase risk are not supported by reconciled broker fills. See the [VistaAI FX architecture and profitability audit](docs/VISTAAI_FX_ARCHITECTURE_AUDIT.md). The checked-in `backtest_results.csv` is an earlier in-sample futures proxy, not a broker results export.
 
 ## Executive Summary
 After a thorough review of the trading bot's source code, several systemic issues have been identified that likely contribute to the bot's lack of profitability. The primary concerns revolve around overly stringent entry criteria, excessively conservative position sizing, and potential mismatches between the strategy's assumptions and live market conditions.

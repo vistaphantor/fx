@@ -1,29 +1,9 @@
-"""
-backtest_quick.py  -  96-hour parameter grid search for the quick-scalp strategy.
-Mirrors the logic in src/quick_scalp_loop.py (no MT5 required).
-Results saved to backtest_results.csv and printed to console.
+"""Research-only 96-hour proxy using Yahoo gold-futures bars, not broker fills.
 
-Run:  python backtest_quick.py
+Do not use its results to promote a strategy or configure live trading.
 """
 
 from __future__ import annotations
-
-import importlib
-import subprocess
-import sys
-
-
-def _ensure(pkg: str, import_as: str | None = None) -> None:
-    try:
-        importlib.import_module(import_as or pkg)
-    except ModuleNotFoundError:
-        print(f"[setup] Installing {pkg}...", flush=True)
-        subprocess.check_call([sys.executable, "-m", "pip", "install", pkg, "-q"])
-
-
-_ensure("yfinance")
-_ensure("pandas")
-_ensure("numpy")
 
 import math
 import itertools
@@ -33,7 +13,6 @@ from typing import List, Tuple, Optional
 
 import numpy as np
 import pandas as pd
-import yfinance as yf
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +191,8 @@ def _ev(sl_dist: float, tp_dist: float, spread: float) -> float:
 # ---------------------------------------------------------------------------
 
 def fetch_ohlcv(symbol: str = "GC=F", hours: int = 96) -> pd.DataFrame:
+    import yfinance as yf
+
     print(f"[data] Downloading {hours}h of 1-min data for {symbol}...", flush=True)
     end   = datetime.now(timezone.utc)
     start = end - timedelta(hours=hours + 3)
@@ -261,7 +242,13 @@ WARMUP     = 50
 M15_WIN    = 50     # M1 bars used as M15 proxy
 
 
-def simulate(candles: List[Candle], p: Params) -> dict:
+def simulate(candles: List[Candle], p: Params, *, roundtrip_fees_usd: float = 0.0) -> dict:
+    """Proxy bars approximate mid prices; debit spread once plus declared total fees."""
+    if not math.isfinite(roundtrip_fees_usd) or roundtrip_fees_usd < 0:
+        raise ValueError("roundtrip_fees_usd must be finite and non-negative")
+    spread_cost = SPREAD / PIP * TICK_VALUE
+    modeled_cost = spread_cost + roundtrip_fees_usd
+    results_context = {"evidence": "in_sample_futures_proxy", "roundtrip_modeled_cost_usd": modeled_cost}
     open_trades: List[Trade] = []
     closed_pnls: List[float] = []
     rejected = 0
@@ -280,15 +267,15 @@ def simulate(candles: List[Candle], p: Params) -> dict:
                 elif next_c.high >= t.tp: pnl = (t.tp - t.entry) / PIP * TICK_VALUE
                 else:
                     mtm = (next_c.close - t.entry) / PIP * TICK_VALUE
-                    if mtm >= p.profit_target_usd: pnl = mtm
+                    if mtm - modeled_cost >= p.profit_target_usd: pnl = mtm
             else:
                 if next_c.high >= t.sl: pnl = (t.entry - t.sl) / PIP * TICK_VALUE
                 elif next_c.low  <= t.tp: pnl = (t.entry - t.tp) / PIP * TICK_VALUE
                 else:
                     mtm = (t.entry - next_c.close) / PIP * TICK_VALUE
-                    if mtm >= p.profit_target_usd: pnl = mtm
+                    if mtm - modeled_cost >= p.profit_target_usd: pnl = mtm
             if pnl is not None:
-                closed_pnls.append(pnl)
+                closed_pnls.append(pnl - modeled_cost)
             else:
                 still_open.append(t)
         open_trades = still_open
@@ -353,7 +340,7 @@ def simulate(candles: List[Candle], p: Params) -> dict:
         sl_dist = atr * p.atr_sl_mult
         tp_dist = atr * p.atr_tp_mult
 
-        if _ev(sl_dist, tp_dist, SPREAD) <= 0:
+        if _ev(sl_dist, tp_dist, modeled_cost / TICK_VALUE * PIP) <= 0:
             rejected += 1; continue
 
         # open trade at next bar open
@@ -374,12 +361,12 @@ def simulate(candles: List[Candle], p: Params) -> dict:
         for t in open_trades:
             pnl = ((last.close - t.entry) if t.direction == Dir.BUY
                    else (t.entry - last.close)) / PIP * TICK_VALUE
-            closed_pnls.append(pnl)
+            closed_pnls.append(pnl - modeled_cost)
 
     total = len(closed_pnls)
     if total == 0:
         return dict(trades=0, net_pnl=0.0, win_rate=0.0,
-                    sharpe=0.0, max_dd=0.0, avg_pnl=0.0, rejected=rejected)
+                    sharpe=0.0, max_dd=0.0, avg_pnl=0.0, rejected=rejected, **results_context)
 
     wins = sum(1 for x in closed_pnls if x > 0)
     net  = sum(closed_pnls)
@@ -387,7 +374,7 @@ def simulate(candles: List[Candle], p: Params) -> dict:
     std  = float(np.std(closed_pnls)) if total > 1 else 1e-9
     sharpe = (avg / std) * math.sqrt(total) if std > 0 else 0.0
 
-    equity  = np.cumsum(closed_pnls)
+    equity  = np.cumsum([0.0, *closed_pnls])
     run_max = np.maximum.accumulate(equity)
     max_dd  = float(np.max(run_max - equity))
 
@@ -399,6 +386,7 @@ def simulate(candles: List[Candle], p: Params) -> dict:
         max_dd=round(max_dd, 4),
         avg_pnl=round(avg, 4),
         rejected=rejected,
+        **results_context,
     )
 
 
@@ -420,18 +408,18 @@ GRID = {
 import multiprocessing
 
 def _run_single_sim(args):
-    keys, combo, candles = args
+    keys, combo, candles, roundtrip_fees_usd = args
     p = Params(**dict(zip(keys, combo)))
-    m = simulate(candles, p)
+    m = simulate(candles, p, roundtrip_fees_usd=roundtrip_fees_usd)
     return {**dict(zip(keys, combo)), **m}
 
-def run_grid_search(candles: List[Candle]) -> pd.DataFrame:
+def run_grid_search(candles: List[Candle], *, roundtrip_fees_usd: float = 0.0) -> pd.DataFrame:
     keys   = list(GRID.keys())
     combos = list(itertools.product(*[GRID[k] for k in keys]))
     total  = len(combos)
     print(f"\n[grid] {total} combos to test using {multiprocessing.cpu_count()} cores...\n", flush=True)
     
-    args = [(keys, combo, candles) for combo in combos]
+    args = [(keys, combo, candles, roundtrip_fees_usd) for combo in combos]
     
     rows = []
     with multiprocessing.Pool() as pool:
@@ -486,29 +474,29 @@ def display_results(df: pd.DataFrame, top_n: int = 15) -> pd.Series:
     return best
 
 
-def suggest_settings(best: pd.Series) -> None:
-    print("--- Suggested .env updates ---")
-    print(f"QUICK_MAX_POSITIONS={int(best['max_positions'])}")
-    print(f"QUICK_PROFIT_TARGET={best['profit_target_usd']}")
-    print(f"# atr_sl_mult={best['atr_sl_mult']}  atr_tp_mult={best['atr_tp_mult']}")
-    print(f"# max_spread_pips={best['max_spread_pips']}  min_body_ratio={best['min_body_ratio']}")
-    print(f"# tick_consistency={best['tick_consistency']}\n")
-
-
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    import argparse
+
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--roundtrip-fees-usd", type=float, required=True,
+                     help="Declared per-0.01-lot commission/slippage/swap cost estimate beyond spread.")
+    cli.add_argument("--output", default="backtest_proxy_results.csv")
+    args = cli.parse_args()
+    if not math.isfinite(args.roundtrip_fees_usd) or args.roundtrip_fees_usd < 0:
+        cli.error("roundtrip fees must be finite and non-negative")
+    print("RESEARCH ONLY: in-sample synthetic fills; NOT evidence of broker profitability.", flush=True)
     df_raw   = fetch_ohlcv("GC=F", hours=96)
     candles  = df_to_candles(df_raw)
     print(f"[data] {len(candles)} candles ready.\n", flush=True)
 
-    results  = run_grid_search(candles)
+    results  = run_grid_search(candles, roundtrip_fees_usd=args.roundtrip_fees_usd)
 
-    csv_path = "backtest_results.csv"
+    csv_path = args.output
     results.to_csv(csv_path, index=False)
     print(f"\n[output] Full results -> {csv_path}\n", flush=True)
 
-    best = display_results(results)
-    suggest_settings(best)
+    display_results(results)

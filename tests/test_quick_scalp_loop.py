@@ -733,7 +733,8 @@ def test_approved_shadow_policy_can_override_tick_quality_block(tmp_path, monkey
     assert not any("QUICK HOLD" in message and "quality_no_last_tick_continuation" in message for message in events)
 
 
-def test_tick_in_out_mode_stops_opening_after_live_pilot_cap(monkeypatch):
+@pytest.mark.parametrize("history_available", [True, False])
+def test_tick_in_out_mode_stops_opening_after_live_pilot_cap(monkeypatch, history_available):
     from src.quick_scalp_loop import run_quick_scalp_loop
 
     events = []
@@ -745,6 +746,9 @@ def test_tick_in_out_mode_stops_opening_after_live_pilot_cap(monkeypatch):
 
         def account_info(self):
             return SimpleNamespace(balance=100.0, equity=100.0)
+
+        def history_get(self):
+            return [] if history_available else None
 
         def symbol_select(self, symbol, enabled):
             return True
@@ -795,6 +799,11 @@ def test_tick_in_out_mode_stops_opening_after_live_pilot_cap(monkeypatch):
         sleep_fn=lambda seconds: None,
         log_fn=lambda message: events.append(message),
     )
+
+    if not history_available:
+        assert opened == []
+        assert any("reason=broker_history_unavailable" in message for message in events)
+        return
 
     assert len(opened) == 1
     assert any("reason=live_pilot_trade_cap" in message for message in events)
@@ -887,6 +896,8 @@ def test_tick_in_out_mode_live_pilot_cap_counts_broker_history_after_restart(mon
                 SimpleNamespace(
                     symbol="XAUUSD",
                     profit=0.10,
+                    commission=-0.02,
+                    swap=0.0,
                     close_time="2026.08.13 15:21:40",
                     comment="quick-scalp",
                 )
@@ -1016,11 +1027,11 @@ def test_closed_quick_pnl_today_sums_broker_history_for_symbol_and_date():
     class FakeMt5:
         def history_get(self):
             return [
-                SimpleNamespace(symbol="XAUUSD", profit=-0.62, close_time="2026.08.13 15:12:33", comment="quick-scalp"),
-                SimpleNamespace(symbol="XAUUSD", profit=0.30, close_time="2026.08.13 15:13:19", comment="quick-scalp"),
-                SimpleNamespace(symbol="XAUUSD", profit=9.99, close_time="2026.08.12 15:13:19", comment="quick-scalp"),
-                SimpleNamespace(symbol="EURUSD", profit=9.99, close_time="2026.08.13 15:13:19", comment="quick-scalp"),
-                SimpleNamespace(symbol="XAUUSD", profit=9.99, close_time="2026.08.13 15:13:19", comment="manual"),
+                SimpleNamespace(symbol="XAUUSD", profit=-0.62, commission=0.0, swap=0.0, close_time="2026.08.13 15:12:33", comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=0.30, commission=0.0, swap=0.0, close_time="2026.08.13 15:13:19", comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=9.99, commission=0.0, swap=0.0, close_time="2026.08.12 15:13:19", comment="quick-scalp"),
+                SimpleNamespace(symbol="EURUSD", profit=9.99, commission=0.0, swap=0.0, close_time="2026.08.13 15:13:19", comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=9.99, commission=0.0, swap=0.0, close_time="2026.08.13 15:13:19", comment="manual"),
             ]
 
     assert closed_quick_pnl_today(
@@ -1038,9 +1049,9 @@ def test_closed_quick_daily_metrics_ignore_blank_close_time_rows():
     class FakeMt5:
         def history_get(self):
             return [
-                SimpleNamespace(symbol="XAUUSD", profit=-5.00, close_time="", comment="quick-scalp"),
-                SimpleNamespace(symbol="XAUUSD", profit=0.21, close_time="2026.08.13 15:21:40", comment="quick-scalp"),
-                SimpleNamespace(symbol="XAUUSD", profit=0.08, close_time="2026.08.13 15:24:19", comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=-5.00, commission=0.0, swap=0.0, close_time="", comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=0.21, commission=0.0, swap=0.0, close_time="2026.08.13 15:21:40", comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=0.08, commission=0.0, swap=0.0, close_time="2026.08.13 15:24:19", comment="quick-scalp"),
             ]
 
     now = datetime(2026, 8, 13, 12, 0, tzinfo=timezone.utc)
@@ -1055,9 +1066,9 @@ def test_quick_history_edge_blocks_negative_real_history():
     class FakeMt5:
         def history_get(self):
             return [
-                SimpleNamespace(symbol="XAUUSD", profit=0.10, comment="quick-scalp"),
-                SimpleNamespace(symbol="XAUUSD", profit=-0.30, comment="quick-scalp"),
-                SimpleNamespace(symbol="XAUUSD", profit=9.99, comment="manual"),
+                SimpleNamespace(symbol="XAUUSD", profit=0.10, commission=0.0, swap=0.0, close_time="2026.08.13 15:13:19", comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=-0.30, commission=0.0, swap=0.0, close_time="2026.08.13 15:13:19", comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=9.99, commission=0.0, swap=0.0, close_time="2026.08.13 15:13:19", comment="manual"),
             ]
 
     edge = resolve_quick_history_edge(
@@ -1082,10 +1093,10 @@ def test_quick_history_edge_allows_positive_real_history():
     class FakeMt5:
         def history_get(self):
             return [
-                SimpleNamespace(symbol="XAUUSD", profit=0.12, comment="quick-scalp"),
-                SimpleNamespace(symbol="XAUUSD", profit=0.08, comment="quick-scalp"),
-                SimpleNamespace(symbol="XAUUSD", profit=-0.03, comment="quick-scalp"),
-                SimpleNamespace(symbol="XAUUSD", profit=0.09, comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=0.12, commission=0.0, swap=0.0, close_time="2026.08.13 15:13:19", comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=0.08, commission=0.0, swap=0.0, close_time="2026.08.13 15:13:19", comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=-0.03, commission=0.0, swap=0.0, close_time="2026.08.13 15:13:19", comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=0.09, commission=0.0, swap=0.0, close_time="2026.08.13 15:13:19", comment="quick-scalp"),
             ]
 
     edge = resolve_quick_history_edge(
@@ -1396,19 +1407,22 @@ def test_shadow_policy_gate_blocks_inversion_until_reviewed(tmp_path):
 def test_quick_loop_daily_target_uses_persisted_start_equity(tmp_path, monkeypatch):
     from src.quick_scalp_loop import run_quick_scalp_loop, save_quick_session_state
 
+    from datetime import datetime, timezone
+
+    today = datetime.now(timezone.utc).date().isoformat()
     events = []
     closed = []
     monkeypatch.chdir(tmp_path)
     session_path = tmp_path / "quick_session_state.json"
     save_quick_session_state(
         {
-            "key": "2026-08-13:123:XAUUSD",
+            "key": f"{today}:123:XAUUSD",
             "symbol": "XAUUSD",
             "login": 123,
-            "date": "2026-08-13",
+            "date": today,
             "start_equity": 500.0,
             "last_equity": 500.0,
-            "updated_at": "2026-08-13T08:00:00+00:00",
+            "updated_at": f"{today}T00:00:00+00:00",
         },
         path=session_path,
     )
@@ -1448,6 +1462,9 @@ def test_quick_loop_daily_target_uses_persisted_start_equity(tmp_path, monkeypat
 def test_quick_loop_daily_loss_shadow_mode_collects_data_without_trading(tmp_path, monkeypatch):
     from src.quick_scalp_loop import run_quick_scalp_loop, save_quick_session_state
 
+    from datetime import datetime, timezone
+
+    today = datetime.now(timezone.utc).date().isoformat()
     events = []
     snapshots = []
     opened = []
@@ -1455,13 +1472,13 @@ def test_quick_loop_daily_loss_shadow_mode_collects_data_without_trading(tmp_pat
     session_path = tmp_path / "quick_session_state.json"
     save_quick_session_state(
         {
-            "key": "2026-08-13:123:XAUUSD",
+            "key": f"{today}:123:XAUUSD",
             "symbol": "XAUUSD",
             "login": 123,
-            "date": "2026-08-13",
+            "date": today,
             "start_equity": 100.0,
             "last_equity": 100.0,
-            "updated_at": "2026-08-13T08:00:00+00:00",
+            "updated_at": f"{today}T00:00:00+00:00",
         },
         path=session_path,
     )
@@ -1555,8 +1572,8 @@ def test_quick_loop_unproven_history_edge_shadow_mode_blocks_new_trades(tmp_path
 
         def history_get(self):
             return [
-                SimpleNamespace(symbol="XAUUSD", profit=0.10, comment="quick-scalp"),
-                SimpleNamespace(symbol="XAUUSD", profit=-0.30, comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=0.10, commission=0.0, swap=0.0, close_time="2026.08.13 15:13:19", comment="quick-scalp"),
+                SimpleNamespace(symbol="XAUUSD", profit=-0.30, commission=0.0, swap=0.0, close_time="2026.08.13 15:13:19", comment="quick-scalp"),
             ]
 
         def symbol_info(self, symbol):

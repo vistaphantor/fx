@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from src.requirements_check import ensure_requirements_satisfied
 
 from run import (
+    BROKER_NOT_READY_EXIT,
     RELOAD_REQUESTED,
     build_code_watcher,
     configure_logging,
@@ -16,6 +17,7 @@ from run import (
     launch_mt4_fallback,
     restart_process,
     set_keep_awake,
+    supports_local_terminal_launch,
 )
 import threading
 import subprocess
@@ -33,7 +35,7 @@ def start_dashboard():
     
     thread = threading.Thread(target=run_server, daemon=True)
     thread.start()
-    logging.info("DASHBOARD SERVER STARTED at http://localhost:8000")
+    logging.info("DASHBOARD START REQUESTED at http://localhost:8000")
 
 
 def _dashboard_is_running(host: str = "127.0.0.1", port: int = 8000) -> bool:
@@ -144,7 +146,7 @@ def run_linux_standby_loop(
     *,
     reload_check_fn=None,
     sleep_fn=None,
-) -> int:
+) -> int | str:
     import json
     import time
     from datetime import datetime, timezone
@@ -166,12 +168,14 @@ def run_linux_standby_loop(
                 "platform": sys.platform,
                 "symbol": settings.trading_symbol,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
-                "message": "Quick dashboard active on Linux; no Windows MT5 terminal attached.",
+                "broker_ready": False,
+                "trading_active": False,
+                "message": "Dashboard only. No verified broker connector is attached.",
             }
             with open(BOT_STATE_FILE, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, indent=2)
             if reload_check_fn is not None and reload_check_fn():
-                return 0
+                return RELOAD_REQUESTED
             sleep(poll)
     except KeyboardInterrupt:
         return 130
@@ -189,53 +193,64 @@ def main() -> int:
         pass
     
     code_watcher = build_code_watcher()
-    start_dashboard()
-
-    try:
-        mt5 = create_mt5_module()
-    except RuntimeError as exc:
-        if os.name != "nt" and not getattr(settings, "quick_prefer_mt4", False):
-            logging.warning("%s", exc)
-            return run_linux_standby_loop(settings, reload_check_fn=code_watcher.has_changes)
-        raise
-    session = Mt5Session(
-        terminal_path=settings.mt5_terminal_path,
-        startup_wait_seconds=settings.mt5_startup_wait_seconds,
-        mt5_module=mt5,
-    )
-
+    prefer_mt4 = bool(getattr(settings, "quick_prefer_mt4", False))
+    fallback_enabled = bool(getattr(settings, "mt4_fallback_enabled", False))
+    session = None
     reload_requested = False
     try:
-        prefer_mt4 = bool(getattr(settings, "quick_prefer_mt4", False))
         if prefer_mt4:
-            logging.info("QUICK_PREFER_MT4 enabled; launching MT4 bridge for quick scalper")
-            mt4 = launch_mt4_fallback(settings)
-            if mt4 is None:
-                logging.error("MT4 bridge did not become ready; quick scalper will not trade")
-                return 0
-            mt5 = mt4
-            session = None
-            account_info = mt5.account_info() if hasattr(mt5, "account_info") else None
+            if not fallback_enabled:
+                logging.error("BROKER NOT READY: QUICK_PREFER_MT4 requires MT4_FALLBACK_ENABLED")
+                return BROKER_NOT_READY_EXIT
+            logging.info("QUICK_PREFER_MT4 enabled; checking the MT4 bridge")
+            mt5 = launch_mt4_fallback(settings)
+            if mt5 is None:
+                logging.error("BROKER NOT READY: no verified MT4 bridge; Quick will not trade")
+                return BROKER_NOT_READY_EXIT
+            account_info = mt5.account_info()
         else:
-            logging.info("Launching MT5 terminal for quick scalper")
             try:
-                session.launch_terminal()
-            except FileNotFoundError:
-                mt4 = launch_mt4_fallback(settings)
-                if mt4 is None:
-                    if getattr(settings, "mt4_fallback_enabled", False):
-                        return 0
-                    raise
-                mt5 = mt4
-                session = None
-                account_info = mt5.account_info() if hasattr(mt5, "account_info") else None
+                mt5 = create_mt5_module()
+            except RuntimeError as exc:
+                logging.warning("Native MT5 is unavailable: %s", exc)
+                mt5 = launch_mt4_fallback(settings) if fallback_enabled else None
+                if mt5 is None:
+                    if not supports_local_terminal_launch() and not fallback_enabled:
+                        start_dashboard()
+                        standby_result = run_linux_standby_loop(settings, reload_check_fn=code_watcher.has_changes)
+                        if standby_result == RELOAD_REQUESTED:
+                            reload_requested = True
+                            return 0
+                        return standby_result
+                    logging.error("BROKER NOT READY: no verified connector; Quick will not trade")
+                    return BROKER_NOT_READY_EXIT
+                account_info = mt5.account_info()
             else:
-                logging.info("Initializing MT5 and logging into HFM quick account")
-                account_info = session.initialize_and_login(
-                    login=settings.hfm_login,
-                    password=settings.hfm_password,
-                    server=settings.hfm_server,
+                session = Mt5Session(
+                    terminal_path=settings.mt5_terminal_path,
+                    startup_wait_seconds=settings.mt5_startup_wait_seconds,
+                    mt5_module=mt5,
                 )
+                logging.info("Launching MT5 terminal for quick scalper")
+                try:
+                    session.launch_terminal()
+                except FileNotFoundError:
+                    mt4 = launch_mt4_fallback(settings) if fallback_enabled else None
+                    if mt4 is None:
+                        logging.error("BROKER NOT READY: MT5 terminal missing and no MT4 bridge ready")
+                        return BROKER_NOT_READY_EXIT
+                    mt5 = mt4
+                    session.shutdown()
+                    session = None
+                    account_info = mt5.account_info()
+                else:
+                    logging.info("Initializing MT5 and logging into HFM quick account")
+                    account_info = session.initialize_and_login(
+                        login=settings.hfm_login,
+                        password=settings.hfm_password,
+                        server=settings.hfm_server,
+                    )
+        start_dashboard()
         # Auto-Correct: Remove Cent suffix if on Demo server
         if "Demo" in settings.hfm_server and settings.trading_symbol.endswith("c"):
             logging.info("DEMO SERVER DETECTED: Stripping 'c' from symbol for compatibility")
