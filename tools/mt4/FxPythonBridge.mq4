@@ -174,11 +174,13 @@ void WritePositionsSnapshot()
 
 void WriteHistorySnapshot()
 {
-   int handle = FileOpen("fx_bridge_history.csv", FILE_WRITE | FILE_CSV | FILE_COMMON, ',');
+   int handle = FileOpen("fx_bridge_history_v2.csv", FILE_WRITE | FILE_CSV | FILE_COMMON, ',');
    if(handle == INVALID_HANDLE)
       return;
 
-   for(int i = 0; i < OrdersHistoryTotal(); i++)
+   int count = OrdersHistoryTotal();
+   FileWrite(handle, "FX_HISTORY_V2", AccountNumber(), TimeToString(TimeCurrent(), TIME_DATE), count);
+   for(int i = 0; i < count; i++)
    {
       if(!OrderSelect(i, SELECT_BY_POS, MODE_HISTORY))
          continue;
@@ -196,9 +198,12 @@ void WriteHistorySnapshot()
          TimeToString(OrderOpenTime(), TIME_DATE | TIME_SECONDS),
          TimeToString(OrderCloseTime(), TIME_DATE | TIME_SECONDS),
          OrderComment(),
-         OrderMagicNumber()
+         OrderMagicNumber(),
+         OrderCommission(),
+         OrderSwap()
       );
    }
+   FileWrite(handle, "FX_HISTORY_END");
    FileClose(handle);
 }
 

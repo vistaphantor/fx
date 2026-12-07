@@ -1,7 +1,16 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 import run
+
+
+@pytest.fixture(autouse=True)
+def _isolate_startup(monkeypatch):
+    monkeypatch.setattr(run, "start_dashboard", lambda: None)
+    monkeypatch.setattr(run, "start_ngrok", lambda: None)
+    monkeypatch.setattr(run, "ensure_requirements_satisfied", lambda: None)
 
 
 def test_main_always_starts_live_signal_loop(monkeypatch):
@@ -273,6 +282,9 @@ def test_main_launches_mt4_fallback_when_mt5_terminal_missing(monkeypatch):
     monkeypatch.setattr(run, "ensure_requirements_satisfied", lambda: events.append("requirements"))
     monkeypatch.setattr(run, "Mt5Session", MissingMt5Session)
     monkeypatch.setattr(run, "Mt4FallbackSession", FakeMt4Session)
+    monkeypatch.setattr(run, "supports_local_terminal_launch", lambda: True)
+    monkeypatch.setattr(run, "mt4_bridge_client", lambda path: SimpleNamespace(is_alive=lambda **kwargs: False))
+    monkeypatch.setattr(run.time, "sleep", lambda _: None)
     monkeypatch.setattr(run, "install_mt4_bridge_ea", lambda *args, **kwargs: SimpleNamespace(
         destination=Path("C:/MT4/MQL4/Experts/FxPythonBridge.mq4"),
         common_files_dir=Path("C:/MT4/Common/Files"),
@@ -282,6 +294,6 @@ def test_main_launches_mt4_fallback_when_mt5_terminal_missing(monkeypatch):
 
     exit_code = run.main()
 
-    assert exit_code == 0
+    assert exit_code == run.BROKER_NOT_READY_EXIT
     assert ("mt4_launch", 654321, "mt4-secret", "HFMarketsKE-Demo Server 2", "XAUUSD", "M1", "FxPythonBridge") in events
     assert "live_loop" not in events

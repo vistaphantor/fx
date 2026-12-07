@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
-from math import exp, sqrt
+from math import exp, isfinite, sqrt
 from pathlib import Path
 from time import sleep
 from uuid import uuid4
@@ -78,6 +78,9 @@ def _build_local_edge_model(settings, log_fn):
         from src.strategy.local_edge_model import LocalEdgeModel
 
         model = LocalEdgeModel.load(getattr(settings, "local_edge_model_path", "data/models/local_edge_model.npz"))
+        if model.target_kind != "broker_net_trade_outcome_v1":
+            log_fn(f"LOCAL EDGE MODEL DISABLED unverified_execution_target={model.target_kind}")
+            return None
         model.threshold = float(getattr(settings, "local_edge_threshold", model.threshold) or model.threshold)
         log_fn(f"LOCAL EDGE MODEL ACTIVE threshold={model.threshold:.3f}")
         return model
@@ -112,7 +115,8 @@ def _run_online_edge_training(settings, log_fn):
                 hidden_size=16,
                 threshold=float(getattr(settings, "local_edge_threshold", 0.55) or 0.55),
                 min_abs_return=0.0,
-                promote=bool(getattr(settings, "local_edge_online_train_promote", False)),
+                # Mixed proxy labels are research-only; auto-promotion cannot write the live gate.
+                promote=False,
                 min_promotion_samples=int(getattr(settings, "local_edge_online_train_min_rows", 120) or 120),
                 min_promotion_precision=0.52,
                 min_promotion_profit_factor=1.05,
@@ -325,6 +329,28 @@ def _sigmoid(value: float) -> float:
 
 def _clamp(value: float, lower: float, upper: float) -> float:
     return max(lower, min(upper, value))
+
+
+def _positive_or_zero(value) -> float:
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return 0.0
+    return number if isfinite(number) and number > 0.0 else 0.0
+
+
+def _reduce_lot(lot, *multipliers) -> float:
+    """Downstream gates may trim a risk allocation; they cannot revive or increase it."""
+    sized = _positive_or_zero(lot)
+    for multiplier in multipliers:
+        sized *= min(1.0, _positive_or_zero(multiplier))
+    return sized
+
+
+def _execution_minimum_lot(mt5_module, symbol: str) -> float:
+    reader = getattr(mt5_module, "symbol_info", None)
+    info = reader(symbol) if reader is not None else None
+    return _positive_or_zero(getattr(info, "volume_min", 0.01)) or 0.01
 
 
 def _local_edge_lot_multiplier(probability: float | None, settings) -> float:
@@ -954,10 +980,14 @@ def _write_live_diagnostic(settings, payload: dict, log_fn) -> None:
 
 
 def _write_paper_trade(settings, payload: dict, log_fn) -> None:
-    if not settings or not getattr(settings, "paper_trade_enabled", True):
+    paper_only = payload.get("execution_mode") == "paper_only"
+    if not paper_only and (not settings or not getattr(settings, "paper_trade_enabled", True)):
         return
     try:
-        _append_jsonl(getattr(settings, "paper_trade_log_path", "data/paper_trades.jsonl"), payload)
+        path = Path(getattr(settings, "paper_trade_log_path", "data/paper_trades.jsonl"))
+        if paper_only:
+            path = path.with_name(f"{path.stem}.paper_only{path.suffix}")
+        _append_jsonl(path, payload)
     except Exception as exc:
         log_fn(f"PAPER TRADE LOG ERROR {payload.get('symbol', 'unknown')} reason={exc}")
 
@@ -987,6 +1017,8 @@ def _paper_trade_state_from_payload(payload: dict) -> dict:
         "take_profit": take_profit,
         "lot": float(payload.get("lot", 0.0) or 0.0),
         "opened_at": payload.get("timestamp"),
+        "execution_mode": payload.get("execution_mode", "live_mirror"),
+        "opened_market_bar": payload.get("opened_market_bar"),
         "max_favorable": 0.0,
         "max_adverse": 0.0,
     }
@@ -1008,6 +1040,10 @@ def _update_open_paper_trades(settings, open_trades: list[dict], live_input, log
 
     for trade in open_trades:
         if trade.get("symbol") and trade.get("symbol") != getattr(live_input, "symbol", ""):
+            remaining.append(trade)
+            continue
+        opening_bar = trade.get("opened_market_bar")
+        if opening_bar and checked_at <= opening_bar:
             remaining.append(trade)
             continue
         direction = str(trade.get("direction", "None"))
@@ -1044,6 +1080,8 @@ def _update_open_paper_trades(settings, open_trades: list[dict], live_input, log
         pnl_points = exit_price - entry if direction == BreakoutDirection.BULLISH.value else entry - exit_price
         close_payload = {
             "event": "paper_trade_close",
+            "execution_mode": trade.get("execution_mode", "live_mirror"),
+            "economics": "gross_price_proxy",
             "paper_trade_id": trade.get("paper_trade_id"),
             "symbol": trade.get("symbol"),
             "direction": direction,
@@ -1188,7 +1226,12 @@ def run_live_signal_loop(
     sleep_fn=sleep,
     log_fn=print,
     settings=None,
+    paper_only: bool = False,
 ) -> None:
+    if paper_only:
+        # Never retain an active order executor in an explicitly non-trading run.
+        executor = None
+        log_fn("PAPER ONLY ACTIVE: no broker order, close, or stop changes")
     # Initialize quant engine components if settings provided and enabled
     symbols = [s.strip() for s in symbol.split(",") if s.strip()]
     if not symbols:
@@ -1253,7 +1296,7 @@ def run_live_signal_loop(
     open_paper_trades: list[dict] = []
     while max_loops is None or loop_count < max_loops:
         import os
-        if os.path.exists("panic.signal"):
+        if not paper_only and os.path.exists("panic.signal"):
             log_fn("!!! PANIC SIGNAL DETECTED - CLOSING ALL ACTIVE POSITIONS !!!")
             for sym in symbols:
                 all_pos = executor.list_bot_positions(sym, comment_prefix="strategy-live")
@@ -1340,7 +1383,7 @@ def run_live_signal_loop(
                 orderflow_signal=orderflow_signal,
             )
 
-            campaign_positions = executor.list_bot_positions(sym)
+            campaign_positions = [] if paper_only else executor.list_bot_positions(sym)
 
             trail_distance = getattr(strategy_profile, "trail_distance", 1.0) if strategy_profile else 1.0
             current_price = float(live_input.m15_candles[-1].close)
@@ -1378,9 +1421,9 @@ def run_live_signal_loop(
             feature_extractor = feature_extractors.get(sym)
             if quant_enabled and feature_extractor is not None and equity_tracker is not None:
                 account_info = mt5_module.account_info() if hasattr(mt5_module, "account_info") else None
-                current_equity = float(getattr(account_info, "equity", 10000.0) or 10000.0) if account_info else 10000.0
+                current_equity = _positive_or_zero(getattr(account_info, "equity", None))
                 equity_snapshot = equity_tracker.update(current_equity)
-                equity_log_path = getattr(settings, "equity_log_path", None) if settings else None
+                equity_log_path = getattr(settings, "equity_log_path", None) if settings and not paper_only else None
                 if equity_log_path:
                     try:
                         from src.strategy.equity_tracker import append_equity_snapshot_to_file
@@ -1429,46 +1472,6 @@ def run_live_signal_loop(
                             log_fn(f"LOCAL EDGE WARN {sym} reason={exc}")
 
 
-                if settings and getattr(settings, "feature_logging_enabled", False):
-                    try:
-                        from src.strategy.features import append_enriched_snapshot_to_file
-
-                        _meta = quant_decision.metadata if quant_decision else {}
-                        _vst = (getattr(strategy_result, "metadata", {}) or {}).get("volatility_state")
-                        _atr_val = float(getattr(_vst, "short_atr", spread or 1.0)) if _vst else float(spread or 1.0)
-                        append_enriched_snapshot_to_file(
-                            features,
-                            settings.feature_log_path,
-                            # Quant decision
-                            quant_is_trade=bool(quant_decision.is_trade) if quant_decision else False,
-                            quant_action=int(quant_decision.action) if quant_decision else 0,
-                            omega_t=float(quant_decision.omega_t) if quant_decision else 0.0,
-                            kelly_fraction=float(_meta.get("kelly_fraction", 0.0)),
-                            ce_score_trade=float((_meta.get("ce_scores") or {}).get(1, 0.0)),
-                            ce_score_flat=float((_meta.get("ce_scores") or {}).get(0, 0.0)),
-                            sharpe_signal=float(quant_decision.sharpe_signal) if quant_decision else 0.0,
-                            drawdown_dampener=float(quant_decision.drawdown_dampener) if quant_decision else 1.0,
-                            lot_multiplier=float(quant_decision.lot_multiplier) if quant_decision else 1.0,
-                            # Trade economics
-                            transaction_cost=float(quant_trade_stats["transaction_cost"]),
-                            win_rate=float(quant_trade_stats["win_rate"]),
-                            avg_win=float(quant_trade_stats["avg_win"]),
-                            avg_loss=float(quant_trade_stats["avg_loss"]),
-                            # Session & macro
-                            session_score=session_score,
-                            dxy_trend=dxy_trend,
-                            drawdown_ratio=float(equity_tracker.drawdown_ratio),
-                            # Execution context
-                            spread=float(spread),
-                            atr=_atr_val,
-                            lot_requested=float(effective_lot),
-                            commission_per_lot=float(getattr(settings, "hfm_commission_per_lot", 6.0)),
-                            current_equity=float(current_equity),
-                            # outcome_label left at -1 sentinel; patched on trade close
-                        )
-                    except Exception:
-                        pass
-
                 recent_returns = list(quant_trade_stats["recent_returns"])
 
                 session_eng = SessionEngine()
@@ -1511,7 +1514,7 @@ def run_live_signal_loop(
                     # accumulated.  That is the primary cause of the spike-and-
                     # collapse pattern observed in the live equity log.
                     # We now block the trade entirely for this loop iteration.
-                    effective_lot = 0.01  # absolute safe minimum; never inherits default
+                    effective_lot = 0.0
                     log_fn(
                         f"QUANT WARMUP BLOCKED {sym} samples={feature_extractor.snapshot_count}/"
                         f"{WARMUP_MIN_SAMPLES} — no trade until buffers populated"
@@ -1546,16 +1549,55 @@ def run_live_signal_loop(
                             avg_loss=float(quant_trade_stats["avg_loss"]),
                             omega_t=quant_decision.omega_t,
                             r_max=quant_params.position_r_max,
-                            volume_min=0.01,
-                            volume_step=0.01,
+                            volume_min=_positive_or_zero(getattr(symbol_info, "volume_min", 0.01)) or 0.01,
+                            volume_step=_positive_or_zero(getattr(symbol_info, "volume_step", 0.01)) or 0.01,
                             price_per_lot=price_risk_per_lot,
                         )
-                        effective_lot *= max(float(getattr(quant_decision, "lot_multiplier", 1.0) or 1.0), 0.0)
+                        effective_lot = _reduce_lot(effective_lot, getattr(quant_decision, "lot_multiplier", 1.0))
                         log_fn(
                             f"QUANT LOT {sym} kelly_lot={effective_lot:.4f} "
                             f"Ω_t={quant_decision.omega_t:.4f} "
                             f"DD_damp={quant_decision.drawdown_dampener:.4f}"
                         )
+                if not paper_only and settings and getattr(settings, "feature_logging_enabled", False):
+                    try:
+                        from src.strategy.features import append_enriched_snapshot_to_file
+
+                        _meta = quant_decision.metadata if quant_decision else {}
+                        _vst = (getattr(strategy_result, "metadata", {}) or {}).get("volatility_state")
+                        _atr_val = float(getattr(_vst, "short_atr", spread or 1.0)) if _vst else float(spread or 1.0)
+                        append_enriched_snapshot_to_file(
+                            features,
+                            settings.feature_log_path,
+                            # Quant decision
+                            quant_is_trade=bool(quant_decision.is_trade) if quant_decision else False,
+                            quant_action=int(quant_decision.action) if quant_decision else 0,
+                            omega_t=float(quant_decision.omega_t) if quant_decision else 0.0,
+                            kelly_fraction=float(_meta.get("kelly_fraction", 0.0)),
+                            ce_score_trade=float((_meta.get("ce_scores") or {}).get(1, 0.0)),
+                            ce_score_flat=float((_meta.get("ce_scores") or {}).get(0, 0.0)),
+                            sharpe_signal=float(quant_decision.sharpe_signal) if quant_decision else 0.0,
+                            drawdown_dampener=float(quant_decision.drawdown_dampener) if quant_decision else 1.0,
+                            lot_multiplier=float(quant_decision.lot_multiplier) if quant_decision else 1.0,
+                            # Trade economics
+                            transaction_cost=float(quant_trade_stats["transaction_cost"]),
+                            win_rate=float(quant_trade_stats["win_rate"]),
+                            avg_win=float(quant_trade_stats["avg_win"]),
+                            avg_loss=float(quant_trade_stats["avg_loss"]),
+                            # Session & macro
+                            session_score=session_score,
+                            dxy_trend=dxy_trend,
+                            drawdown_ratio=float(equity_tracker.drawdown_ratio),
+                            # Execution context
+                            spread=float(spread),
+                            atr=_atr_val,
+                            lot_requested=float(effective_lot),
+                            commission_per_lot=float(getattr(settings, "hfm_commission_per_lot", 6.0)),
+                            current_equity=float(current_equity),
+                            # No verified close outcome exists for this snapshot yet.
+                        )
+                    except Exception as exc:
+                        log_fn(f"FEATURE LOG ERROR {sym} reason={exc}")
             else:
                 local_edge_allows = True
 
@@ -1623,7 +1665,7 @@ def run_live_signal_loop(
                             metadata={"fusion_decision": _fusion_payload(fusion_decision)},
                         )
                     else:
-                        effective_lot = max(effective_lot * fusion_decision.lot_multiplier, 0.01)
+                        effective_lot = _reduce_lot(effective_lot, fusion_decision.lot_multiplier)
                 except Exception as exc:
                     log_fn(f"DECISION FUSION WARN {sym} reason={exc}")
             elif getattr(strategy_result, "is_trade", False) and not local_edge_allows:
@@ -1634,7 +1676,15 @@ def run_live_signal_loop(
                     metadata={"local_edge_probability": local_edge_probability},
                 )
 
-            if strategy_result_for_execution.is_trade:
+            if strategy_result_for_execution.is_trade and _positive_or_zero(effective_lot) == 0.0:
+                strategy_result_for_execution = TopDownNoTrade(
+                    is_trade=False,
+                    reason="risk_sizing_refused",
+                    failed_node="risk_sizing",
+                    metadata={"lot": effective_lot},
+                )
+
+            if strategy_result_for_execution.is_trade and not paper_only:
                 if _check_correlation_limit(
                     executor=executor,
                     symbols=symbols,
@@ -1650,16 +1700,17 @@ def run_live_signal_loop(
                         metadata={"aligned_exposure_limit": 2.5 * lot},
                     )
 
-            dashboard_state = _build_standard_training_state(
-                mt5_module=mt5_module,
-                symbol=sym,
-                live_input=live_input,
-                strategy_result=strategy_result_for_execution,
-                positions=campaign_positions,
-                quant_decision=quant_decision,
-            )
-            save_training_snapshot(dashboard_state)
-            save_bot_state(dashboard_state)
+            if not paper_only:
+                dashboard_state = _build_standard_training_state(
+                    mt5_module=mt5_module,
+                    symbol=sym,
+                    live_input=live_input,
+                    strategy_result=strategy_result_for_execution,
+                    positions=campaign_positions,
+                    quant_decision=quant_decision,
+                )
+                save_training_snapshot(dashboard_state)
+                save_bot_state(dashboard_state)
 
             if campaign_positions:
                 try:
@@ -1696,18 +1747,32 @@ def run_live_signal_loop(
                     effective_lot=effective_lot,
                     event="trade_candidate",
                 )
-                _write_live_diagnostic(settings, diagnostic_payload, log_fn)
+                _write_live_diagnostic(None if paper_only else settings, diagnostic_payload, log_fn)
                 if not execution_assessment.is_tradeable:
                     log_fn(
                         f"LIVE NO TRADE {sym} reason={execution_assessment.reason} "
                         f"node=execution_engine rr={execution_assessment.effective_rr:.3f}"
                     )
                     diagnostic_payload["event"] = "no_trade"
-                    _write_live_diagnostic(settings, diagnostic_payload, log_fn)
+                    _write_live_diagnostic(None if paper_only else settings, diagnostic_payload, log_fn)
                 else:
-                    adjusted_lot = max(effective_lot * execution_assessment.recommended_lot_multiplier, 0.01)
+                    adjusted_lot = _reduce_lot(effective_lot, execution_assessment.recommended_lot_multiplier)
+                    minimum_lot = _execution_minimum_lot(getattr(executor, "mt5_module", mt5_module), sym)
+                    if adjusted_lot < minimum_lot or adjusted_lot <= 0.0:
+                        diagnostic_payload["event"] = "no_trade"
+                        diagnostic_payload["reason"] = "risk_size_below_broker_minimum"
+                        _write_live_diagnostic(None if paper_only else settings, diagnostic_payload, log_fn)
+                        log_fn(f"LIVE NO TRADE {sym} reason=risk_size_below_broker_minimum")
+                        continue
+                    if paper_only and any(trade.get("symbol") == sym for trade in open_paper_trades):
+                        continue
                     paper_payload = dict(diagnostic_payload)
                     paper_payload["event"] = "paper_trade_open"
+                    paper_payload["execution_mode"] = "paper_only" if paper_only else "live_mirror"
+                    paper_payload["economics"] = "gross_price_proxy"
+                    if paper_only:
+                        market_bar = (getattr(live_input, "m5_candles", None) or live_input.m15_candles)[-1]
+                        paper_payload["opened_market_bar"] = _latest_candle_timestamp(market_bar)
                     paper_payload["lot"] = float(adjusted_lot)
                     paper_state = _paper_trade_state_from_payload(paper_payload)
                     paper_payload["paper_trade_id"] = paper_state["paper_trade_id"]
@@ -1719,6 +1784,8 @@ def run_live_signal_loop(
                         f"entry={strategy_result_for_execution.entry_price} sl={strategy_result_for_execution.stop_loss} "
                         f"tp={strategy_result_for_execution.take_profit} lot={adjusted_lot}"
                     )
+                    if paper_only:
+                        continue
                     try:
                         position = executor.open_strategy_trade(
                             symbol=sym,
@@ -1746,7 +1813,7 @@ def run_live_signal_loop(
                         )
             else:
                 _write_live_diagnostic(
-                    settings,
+                    None if paper_only else settings,
                     _diagnostic_payload(
                         symbol=sym,
                         live_input=live_input,
@@ -1763,7 +1830,8 @@ def run_live_signal_loop(
 
         loop_count += 1
         if (
-            settings is not None
+            not paper_only
+            and settings is not None
             and getattr(settings, "local_edge_online_train_enabled", False)
             and loop_count % int(getattr(settings, "local_edge_online_train_interval_loops", 30) or 30) == 0
         ):
@@ -1877,10 +1945,12 @@ def _handle_campaign_action(
                 f"reason={execution_assessment.reason}"
             )
             return
-        adjusted_add_lot = max(
-            action.add_lot * add_decision.lot_multiplier * execution_assessment.recommended_lot_multiplier,
-            0.01,
+        adjusted_add_lot = _reduce_lot(
+            action.add_lot, add_decision.lot_multiplier, execution_assessment.recommended_lot_multiplier
         )
+        if adjusted_add_lot <= 0 or adjusted_add_lot < _execution_minimum_lot(getattr(executor, "mt5_module", None), symbol):
+            log_fn(f"LIVE CAMPAIGN HOLD {symbol} reason=risk_size_below_broker_minimum")
+            return
         position = executor.open_strategy_trade(
             symbol=symbol,
             direction=add_decision.direction,

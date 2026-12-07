@@ -10,6 +10,7 @@ from pathlib import Path
 from time import sleep, time
 
 from src.market_data import fetch_candles
+from src.quick_broker_history import closed_today, read_closed_positions
 from src.quick_shadow_trainer import load_shadow_policy_payload, policy_from_payload, shadow_policy_allows_features
 from src.strategy.breakout import BreakoutDirection
 from src.strategy.structural import detect_fair_value_gaps
@@ -571,6 +572,8 @@ def resolve_quick_shadow_edge(
 
 
 def should_block_for_unproven_edge(history_edge: QuickHistoryEdge, shadow_edge: QuickShadowEdge) -> bool:
+    if history_edge.reason == "history_unavailable":
+        return True
     if history_edge.allowed:
         return False
     if history_edge.trade_count < 30 and history_edge.net_profit >= 0.0 and shadow_edge.allowed:
@@ -836,45 +839,19 @@ def save_quick_session_state(state: dict, *, path: str | Path | None = None) -> 
         pass
 
 
-def closed_quick_pnl_today(mt5_module, symbol: str, now: datetime | None = None) -> float:
-    history_get = getattr(mt5_module, "history_get", None)
-    if history_get is None:
-        return 0.0
-    current = now or datetime.now(timezone.utc)
-    mt4_date = current.strftime("%Y.%m.%d")
-    total = 0.0
-    for deal in history_get() or []:
-        if str(getattr(deal, "symbol", "")) != str(symbol):
-            continue
-        if not str(getattr(deal, "comment", "")).startswith(QUICK_COMMENT_PREFIX):
-            continue
-        close_time = str(getattr(deal, "close_time", ""))
-        if not close_time.startswith(mt4_date):
-            continue
-        try:
-            total += float(getattr(deal, "profit", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            continue
-    return total
+def _closed_quick_today(mt5_module, symbol: str, now: datetime | None = None):
+    now = now or datetime.now(timezone.utc)
+    return closed_today(mt5_module, read_closed_positions(mt5_module, symbol, QUICK_COMMENT_PREFIX, now), now)
 
 
-def closed_quick_trade_count_today(mt5_module, symbol: str, now: datetime | None = None) -> int:
-    history_get = getattr(mt5_module, "history_get", None)
-    if history_get is None:
-        return 0
-    current = now or datetime.now(timezone.utc)
-    mt4_date = current.strftime("%Y.%m.%d")
-    count = 0
-    for deal in history_get() or []:
-        if str(getattr(deal, "symbol", "")) != str(symbol):
-            continue
-        if not str(getattr(deal, "comment", "")).startswith(QUICK_COMMENT_PREFIX):
-            continue
-        close_time = str(getattr(deal, "close_time", ""))
-        if not close_time.startswith(mt4_date):
-            continue
-        count += 1
-    return count
+def closed_quick_pnl_today(mt5_module, symbol: str, now: datetime | None = None) -> float | None:
+    positions = _closed_quick_today(mt5_module, symbol, now)
+    return sum(item.pnl for item in positions) if positions is not None else None
+
+
+def closed_quick_trade_count_today(mt5_module, symbol: str, now: datetime | None = None) -> int | None:
+    positions = _closed_quick_today(mt5_module, symbol, now)
+    return len(positions) if positions is not None else None
 
 
 def resolve_quick_history_edge(
@@ -888,21 +865,11 @@ def resolve_quick_history_edge(
     max_loss_streak: int = 3,
     lookback_trades: int = 100,
 ) -> QuickHistoryEdge:
-    history_get = getattr(mt5_module, "history_get", None)
-    if history_get is None:
-        return QuickHistoryEdge(True, "history_unavailable", 0, 0.0, 0.0, 0.0, 0.0, 0)
+    positions = read_closed_positions(mt5_module, symbol, QUICK_COMMENT_PREFIX)
+    if positions is None:
+        return QuickHistoryEdge(False, "history_unavailable", 0, None, 0.0, 0.0, 0.0, 0)
 
-    profits: list[float] = []
-    for deal in history_get() or []:
-        if str(getattr(deal, "symbol", "")) != str(symbol):
-            continue
-        if not str(getattr(deal, "comment", "")).startswith(QUICK_COMMENT_PREFIX):
-            continue
-        try:
-            profits.append(float(getattr(deal, "profit", 0.0) or 0.0))
-        except (TypeError, ValueError):
-            continue
-    profits = profits[-max(1, int(lookback_trades)):]
+    profits = [item.pnl for item in positions[-max(1, int(lookback_trades)):]]
     trade_count = len(profits)
     wins = [value for value in profits if value > 0.0]
     losses = [value for value in profits if value < 0.0]
@@ -1170,7 +1137,7 @@ class QuickHistoryEdge:
     allowed: bool
     reason: str
     trade_count: int
-    net_profit: float
+    net_profit: float | None
     win_rate: float
     profit_factor: float
     expectancy: float
@@ -1966,23 +1933,22 @@ def run_quick_scalp_loop(
             sleep_fn(30)
             continue
 
+        history_missing = False
         account_info = mt5_module.account_info() if hasattr(mt5_module, "account_info") else None
         if account_info is not None and session_start_equity is None:
-            closed_pnl_today = closed_quick_pnl_today(mt5_module, symbol)
-            live_entries_opened = max(live_entries_opened, closed_quick_trade_count_today(mt5_module, symbol))
-            current_balance = float(getattr(account_info, "balance", getattr(account_info, "equity", 0.0)) or 0.0)
-            reconstructed_start_equity = (
-                current_balance - closed_pnl_today if hasattr(mt5_module, "history_get") else None
-            )
+            closed_positions_today = _closed_quick_today(mt5_module, symbol)
+            closed_pnl_today = "unavailable"
+            if closed_positions_today is not None:
+                live_entries_opened = max(live_entries_opened, len(closed_positions_today))
+                closed_pnl_today = f"{sum(item.pnl for item in closed_positions_today):.2f}"
             session_state = load_or_create_quick_session_state(
                 symbol=symbol,
                 account_info=account_info,
-                start_equity_override=reconstructed_start_equity,
             )
             session_start_equity = float(session_state.get("start_equity", 0.0) or 0.0)
             log_fn(
                 f"QUICK HFT SESSION START {symbol} start_equity={session_start_equity:.2f} "
-                f"session_key={session_state.get('key', '')} closed_pnl_today={closed_pnl_today:.2f}"
+                f"session_key={session_state.get('key', '')} closed_pnl_today={closed_pnl_today}"
             )
 
         if account_info is not None and session_start_equity is not None:
@@ -2103,9 +2069,10 @@ def run_quick_scalp_loop(
                 shadow_edge = resolve_quick_shadow_edge(symbol=symbol)
                 if should_block_for_unproven_edge(history_edge, shadow_edge):
                     if not unproven_edge_logged:
+                        history_net = "unavailable" if history_edge.net_profit is None else f"{history_edge.net_profit:.2f}"
                         log_fn(
                             f"QUICK HISTORY EDGE BLOCK {symbol} reason={history_edge.reason} "
-                            f"trades={history_edge.trade_count} net={history_edge.net_profit:.2f} "
+                            f"trades={history_edge.trade_count} net={history_net} "
                             f"win_rate={history_edge.win_rate:.3f} "
                             f"profit_factor={history_edge.profit_factor:.3f} "
                             f"expectancy={history_edge.expectancy:.3f} "
@@ -2116,7 +2083,8 @@ def run_quick_scalp_loop(
                             f"shadow_expectancy={shadow_edge.expectancy_proxy:.3f}"
                         )
                         unproven_edge_logged = True
-                    all_pos = executor.list_bot_positions(symbol, comment_prefix=QUICK_COMMENT_PREFIX)
+                    history_missing = history_edge.reason == "history_unavailable"
+                    all_pos = [] if history_missing else executor.list_bot_positions(symbol, comment_prefix=QUICK_COMMENT_PREFIX)
                     for p in all_pos:
                         try:
                             executor.close_position(p, comment="UNPROVEN-EDGE-EXIT")
@@ -2126,7 +2094,7 @@ def run_quick_scalp_loop(
                         mt5_module=mt5_module,
                         symbol=symbol,
                         account_info=account_info,
-                        status="unproven_history_edge",
+                        status="broker_history_unavailable" if history_missing else "unproven_history_edge",
                         session_start_equity=session_start_equity,
                         session_pnl=session_pnl,
                         daily_profit_target=daily_profit_target,
@@ -2135,14 +2103,15 @@ def run_quick_scalp_loop(
                         max_loss=max_loss,
                         lot=lot,
                     )
-                    loop_count += 1
-                    if reload_check_fn is not None and reload_check_fn():
-                        log_fn(f"CODE CHANGE DETECTED {symbol} reloading bot")
-                        return "reload_requested"
-                    if max_loops is not None and loop_count >= max_loops:
-                        break
-                    sleep_fn(poll_seconds)
-                    continue
+                    if not history_missing:
+                        loop_count += 1
+                        if reload_check_fn is not None and reload_check_fn():
+                            log_fn(f"CODE CHANGE DETECTED {symbol} reloading bot")
+                            return "reload_requested"
+                        if max_loops is not None and loop_count >= max_loops:
+                            break
+                        sleep_fn(poll_seconds)
+                        continue
 
         # 1. Hard Stop Check (Global Account Protection)
         if max_loss > 0 and account_info and getattr(account_info, "profit", 0) <= -abs(max_loss):
@@ -2295,14 +2264,26 @@ def run_quick_scalp_loop(
         ):
             loss_cooldown_until = time() + max(0, int(loss_cooldown_seconds))
 
+        if history_missing:
+            # Keep protective exit logic above running, but neither entry
+            # branch may send a new order while its evidence is unavailable.
+            loop_count += 1
+            if reload_check_fn is not None and reload_check_fn():
+                return "reload_requested"
+            if max_loops is not None and loop_count >= max_loops:
+                break
+            sleep_fn(poll_seconds)
+            continue
+
         positions = executor.list_bot_positions(symbol, comment_prefix=QUICK_COMMENT_PREFIX)
         if tick_in_out_mode:
             trade_direction = direction
-            if int(live_pilot_max_trades) > 0 and hasattr(mt5_module, "history_get"):
-                live_entries_opened = max(
-                    live_entries_opened,
-                    closed_quick_trade_count_today(mt5_module, symbol) + len(positions),
-                )
+            pilot_history_available = True
+            if int(live_pilot_max_trades) > 0:
+                trade_count = closed_quick_trade_count_today(mt5_module, symbol)
+                pilot_history_available = trade_count is not None
+                if pilot_history_available:
+                    live_entries_opened = max(live_entries_opened, trade_count + len(positions))
             if trade_direction is None:
                 log_hold_once(
                     f"QUICK HOLD {symbol} mode=tick_in_out reason={tick_guidance.reason} "
@@ -2323,6 +2304,8 @@ def run_quick_scalp_loop(
                         f"QUICK HOLD {symbol} mode=tick_in_out reason=max_positions "
                         f"positions={len(positions)} max_positions={int(max_positions)}"
                     )
+                elif not pilot_history_available:
+                    log_hold_once(f"QUICK HOLD {symbol} mode=tick_in_out reason=broker_history_unavailable")
                 elif int(live_pilot_max_trades) > 0 and live_entries_opened >= int(live_pilot_max_trades):
                     log_hold_once(
                         f"QUICK HOLD {symbol} mode=tick_in_out reason=live_pilot_trade_cap "

@@ -89,7 +89,7 @@
         <header>
             <div class="logo-area"><h1>QUANTUM ULTRA V2</h1></div>
             <div style="display: flex; gap: 1.5rem; align-items: center;">
-                <div id="connection-status" style="font-size: 0.75rem; color: var(--success); font-weight: 800; letter-spacing: 1px;">● STATISTICAL ENGINE ONLINE</div>
+                <div id="connection-status" style="font-size: 0.75rem; color: var(--success); font-weight: 800; letter-spacing: 1px;">WAITING FOR BOT STATE</div>
                 <button class="panic-btn" onclick="triggerPanic()">Panic: Close All</button>
             </div>
         </header>
@@ -137,7 +137,7 @@
             <div class="card history-card">
                 <div class="card-title">Execution History</div>
                 <table class="history-table">
-                    <thead><tr><th>Time</th><th>Ticket</th><th>Reason</th><th>Profit (USD)</th></tr></thead>
+                    <thead><tr><th>Time</th><th>Ticket</th><th>Reason</th><th>Reported P&amp;L</th></tr></thead>
                     <tbody id="history-body"></tbody>
                 </table>
             </div>
@@ -179,15 +179,30 @@
             }
         }
 
+        function dashboardConnectionStatus(data) {
+            if (data.status === "waiting_for_bot") return "WAITING FOR BOT STATE";
+            if (data.broker_ready === false || data.status === "linux_standby") {
+                return "DASHBOARD ONLY · BROKER NOT CONNECTED";
+            }
+            const status = data.trading?.status || "";
+            const symbol = data.trading?.symbol || data.symbol || "BOT";
+            if (["shadow_only_training", "daily_loss_limit_hit", "daily_profit_target_hit", "unproven_history_edge"].includes(status)) {
+                return `NO NEW LIVE ENTRIES · ${symbol} · ${status.replaceAll("_", " ")}`;
+            }
+            // A published state snapshot shows bot activity, not a live broker check.
+            return `LAST BOT SNAPSHOT · ${symbol}${status ? " · " + status : ""}`;
+        }
+
         async function updateDashboard() {
             try {
                 const res = await fetch('api/state');
                 const data = await res.json();
-                if (data.status === "waiting_for_bot") {
-                    setText('connection-status', 'WAITING FOR BOT STATE');
+                setText('connection-status', dashboardConnectionStatus(data));
+                if (data.status === "waiting_for_bot" || data.broker_ready === false || data.status === "linux_standby") {
+                    for (const id of ["equity", "balance", "profit", "target-label"]) setText(id, "—");
+                    if ($('history-body')) $('history-body').textContent = "";
                     return;
                 }
-                setText('connection-status', `LIVE ${data.trading?.symbol || 'BOT'} ${data.trading?.status || ''}`);
 
                 // Math Row
                 if (data.signals && data.signals.quant) {
@@ -216,7 +231,7 @@
                 $('gauge-fill').style.width = pct + '%';
                 
                 const targetVal = numberOrZero(trading.target_value);
-                setText('target-label', `TARGET: +${targetVal.toFixed(2)} ${account.currency || 'USD'}`);
+                setText('target-label', `TARGET: +${targetVal.toFixed(2)} ${account.currency || 'currency unverified'}`);
 
                 if (data.signals && data.signals.mtf) {
                     updateTrend('mtf-m1', data.signals.mtf.m1);

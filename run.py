@@ -24,7 +24,7 @@ def create_mt5_module():
     except ImportError as exc:
         raise RuntimeError(
             "MetaTrader5 Python package is only available on Windows; "
-            "enable MT4_FALLBACK_ENABLED / QUICK_PREFER_MT4 or run in Linux standby mode."
+            "use an explicitly configured compatible MT4 file bridge or run Quick in dashboard-only standby."
         ) from exc
 
     return mt5
@@ -106,7 +106,7 @@ def start_dashboard():
     
     thread = threading.Thread(target=run_server, daemon=True)
     thread.start()
-    logging.info("DASHBOARD SERVER STARTED at http://localhost:%s", NGROK_LOCAL_PORT)
+    logging.info("DASHBOARD START REQUESTED at http://localhost:%s", NGROK_LOCAL_PORT)
 
 
 def start_ngrok():
@@ -198,9 +198,65 @@ def force_standard_settings(settings):
     return settings
 
 
-def launch_mt4_fallback(settings):
+BROKER_NOT_READY_EXIT = 2
+
+
+def supports_local_terminal_launch() -> bool:
+    """The local MT4 launcher starts a Windows executable."""
+    return os.name == "nt"
+
+
+def _verified_mt4_account(bridge, expected_login, *, require_trade_permission: bool = True) -> bool:
+    try:
+        account = bridge.account_info()
+        if account is None or int(account.login) != int(expected_login):
+            logging.error("MT4 bridge is unavailable: heartbeat account does not match the configured account")
+            return False
+    except (AttributeError, OSError, TypeError, ValueError):
+        logging.error("MT4 bridge is unavailable: account heartbeat could not be read")
+        return False
+    if require_trade_permission and getattr(account, "trade_allowed", None) is not True:
+        logging.error("MT4 bridge is unavailable: terminal trading permission is not confirmed")
+        return False
+    return True
+
+
+def _attach_external_mt4_bridge(settings, *, read_only: bool = False):
+    """Attach to an explicitly configured, already running MT4 file bridge."""
+    data_path = getattr(settings, "mt4_data_path", "")
+    if not data_path:
+        logging.error("MT4 bridge is unavailable: set MT4_DATA_PATH to the running terminal's data directory")
+        return None
+    expected_login = getattr(settings, "mt4_login", None) or getattr(settings, "hfm_login", None)
+    try:
+        data_dir = Path(data_path).expanduser().resolve()
+        common_files_dir = data_dir.parent / "Common" / "Files"
+        if not (data_dir / "MQL4").is_dir() or not common_files_dir.is_dir():
+            logging.error("MT4 bridge is unavailable: terminal data or sibling Common/Files is missing")
+            return None
+        client = mt4_bridge_client(common_files_dir)
+        # Refuse future/stale timestamps, including incorrectly mounted copies.
+        if not expected_login or not client.is_alive(max_age_seconds=10.0):
+            logging.error("MT4 bridge is unavailable: configured account or fresh heartbeat is missing")
+            return None
+        if client.heartbeat_file.stat().st_mtime > time.time() + 1.0:
+            logging.error("MT4 bridge is unavailable: heartbeat timestamp is in the future")
+            return None
+        bridge = mt4_bridge_module(common_files_dir)
+    except (OSError, RuntimeError):
+        logging.error("MT4 bridge is unavailable: configured path or heartbeat could not be read")
+        return None
+    if not _verified_mt4_account(bridge, expected_login, require_trade_permission=not read_only):
+        return None
+    logging.info("BROKER %s CONNECTOR READY: existing MT4 file bridge", "DATA" if read_only else "ORDER")
+    return bridge
+
+
+def launch_mt4_fallback(settings, *, read_only: bool = False):
     if not getattr(settings, "mt4_fallback_enabled", False):
         return None
+    if read_only or not supports_local_terminal_launch():
+        return _attach_external_mt4_bridge(settings, read_only=read_only)
     mt4_login = getattr(settings, "mt4_login", None) or getattr(settings, "hfm_login")
     mt4_password = getattr(settings, "mt4_password", "") or getattr(settings, "hfm_password")
     mt4_server = getattr(settings, "mt4_server", "") or getattr(settings, "hfm_server")
@@ -238,8 +294,10 @@ def launch_mt4_fallback(settings):
         client = mt4_bridge_client(common_files_dir)
         for _ in range(max(1, int(settings.mt5_startup_wait_seconds))):
             if client.is_alive(max_age_seconds=10.0):
-                logging.warning("FxPythonBridge heartbeat detected; MT4 bridge EA is running")
-                return mt4_bridge_module(common_files_dir)
+                bridge = mt4_bridge_module(common_files_dir)
+                if _verified_mt4_account(bridge, mt4_login):
+                    logging.info("BROKER CONNECTOR READY: launched MT4 file bridge")
+                    return bridge
             time.sleep(1)
         logging.warning("MT4 launched and FxPythonBridge auto-attach was requested, but no bridge heartbeat was detected")
     else:
@@ -472,7 +530,9 @@ def run_backtest_mode(mt5, settings, days, starting_equity=10000.0):
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--backtest", action="store_true", help="Run in backtest mode")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--backtest", action="store_true", help="Run in backtest mode")
+    mode.add_argument("--paper-only", action="store_true", help="Read market data and simulate trades without submitting broker orders")
     parser.add_argument("--days", type=int, default=15, help="Number of days to backtest")
     parser.add_argument("--backtest-equity", type=float, default=10000.0, help="Starting account equity for run.py backtest")
     args = parser.parse_args()
@@ -482,23 +542,61 @@ def main() -> int:
     set_keep_awake()
     settings = force_standard_settings(load_settings())
     
-    if not args.backtest:
-        code_watcher = build_code_watcher()
-        start_dashboard()
-        start_ngrok()
+    def configured_fallback():
+        # Do not launch MT4 with automated trading enabled for read-only modes.
+        if args.paper_only or args.backtest:
+            return launch_mt4_fallback(settings, read_only=True)
+        return launch_mt4_fallback(settings)
 
-    mt5 = create_mt5_module()
-    session = Mt5Session(
-        terminal_path=settings.mt5_terminal_path,
-        startup_wait_seconds=settings.mt5_startup_wait_seconds,
-        mt5_module=mt5,
-    )
-
+    session = None
     reload_requested = False
     try:
+        try:
+            mt5 = create_mt5_module()
+        except RuntimeError as exc:
+            logging.warning("Native MT5 is unavailable: %s", exc)
+            mt5 = configured_fallback()
+            if mt5 is None:
+                logging.error("BROKER NOT READY: Standard FX will not start")
+                return BROKER_NOT_READY_EXIT
+        else:
+            session = Mt5Session(
+                terminal_path=settings.mt5_terminal_path,
+                startup_wait_seconds=settings.mt5_startup_wait_seconds,
+                mt5_module=mt5,
+            )
+            logging.info("Launching MT5 terminal")
+            try:
+                session.launch_terminal()
+            except FileNotFoundError:
+                mt5 = configured_fallback()
+                if mt5 is None:
+                    logging.error("BROKER NOT READY: MT5 terminal missing and no MT4 bridge ready")
+                    return BROKER_NOT_READY_EXIT
+                session.shutdown()
+                session = None
+            else:
+                logging.info("Initializing MT5 and logging into HFM")
+                account_info = session.initialize_and_login(
+                    login=settings.hfm_login,
+                    password=settings.hfm_password,
+                    server=settings.hfm_server,
+                )
+                if account_info is not None:
+                    logging.info("Connected account login=%s", getattr(account_info, "login", "unknown"))
+
+        if args.backtest:
+            run_backtest_mode(mt5, settings, args.days, starting_equity=args.backtest_equity)
+            return 0
+
+        code_watcher = build_code_watcher()
+        # Paper-only does not publish a live dashboard snapshot or expose a tunnel.
+        if not args.paper_only:
+            start_dashboard()
+            start_ngrok()
         tradingview_alert_store = None
         tradingview_server = None
-        if settings.tradingview_webhook_enabled:
+        if not args.paper_only and settings.tradingview_webhook_enabled:
             tradingview_alert_store = TradingViewAlertStore(
                 max_age_seconds=settings.tradingview_alert_max_age_seconds,
             )
@@ -515,37 +613,13 @@ def main() -> int:
                 settings.tradingview_webhook_port,
             )
 
-        logging.info("Launching MT5 terminal")
-        try:
-            session.launch_terminal()
-        except FileNotFoundError:
-            mt4 = launch_mt4_fallback(settings)
-            if mt4 is None:
-                if getattr(settings, "mt4_fallback_enabled", False):
-                    return 0
-                raise
-            mt5 = mt4
-            session = None
-        else:
-            logging.info("Initializing MT5 and logging into HFM")
-            account_info = session.initialize_and_login(
-                login=settings.hfm_login,
-                password=settings.hfm_password,
-                server=settings.hfm_server,
-            )
-            if account_info is not None:
-                logging.info("Connected account login=%s", getattr(account_info, "login", "unknown"))
-
-        if args.backtest:
-            run_backtest_mode(mt5, settings, args.days, starting_equity=args.backtest_equity)
-            return 0
-
         logging.info(
-            "Starting live/demo strategy loop for symbol=%s lot=%s",
+            "Starting %s strategy loop for symbol=%s lot=%s",
+            "paper-only" if args.paper_only else "broker-order",
             settings.trading_symbol,
             settings.default_trade_lot,
         )
-        executor = TradeExecutor(mt5)
+        executor = None if args.paper_only else TradeExecutor(mt5)
         loop_result = run_live_signal_loop(
             mt5_module=mt5,
             executor=executor,
@@ -562,6 +636,7 @@ def main() -> int:
             reload_check_fn=code_watcher.has_changes,
             log_fn=logging.info,
             settings=settings,
+            paper_only=args.paper_only,
         )
         reload_requested = loop_result == RELOAD_REQUESTED
         return 0

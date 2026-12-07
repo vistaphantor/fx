@@ -104,8 +104,10 @@ class LocalEdgeModel:
         feature_mean,
         feature_std,
         threshold: float = 0.55,
+        target_kind: str = "unverified_legacy",
     ):
         self.weights = weights
+        self.target_kind = target_kind
         self.feature_mean = np.asarray(feature_mean, dtype=np.float64)
         self.feature_std = np.asarray(feature_std, dtype=np.float64)
         self.threshold = float(threshold)
@@ -131,7 +133,8 @@ class LocalEdgeModel:
                 weights["b3"] = data["b3"]
 
         threshold = float(data["threshold"]) if "threshold" in data else 0.55
-        return cls(weights, data["feature_mean"], data["feature_std"], threshold=threshold)
+        target_kind = str(np.asarray(data["target_kind"]).item()) if "target_kind" in data else "unverified_legacy"
+        return cls(weights, data["feature_mean"], data["feature_std"], threshold=threshold, target_kind=target_kind)
 
     def predict_probability(self, features: dict) -> float:
         x = vectorize_features(features)
@@ -674,6 +677,7 @@ def save_model(model: LocalEdgeModel, path: str | Path, report: dict | None = No
         "feature_mean": model.feature_mean,
         "feature_std": model.feature_std,
         "threshold": np.asarray(model.threshold),
+        "target_kind": np.asarray(model.target_kind),
     }
     for key, val in model.weights.items():
         save_kwargs[key] = np.asarray(val)

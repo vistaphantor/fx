@@ -298,28 +298,61 @@ class Mt4BridgeModule:
             positions = [position for position in positions if position.symbol == symbol]
         return positions
 
+    def _read_history_snapshot(self):
+        from datetime import datetime
+
+        path = self.common_files_dir / "fx_bridge_history_v2.csv"
+        try:
+            age = time.time() - path.stat().st_mtime
+            if not 0 <= age <= 10:
+                return None
+            rows = self._read_rows(path)
+            if len(rows) < 2 or len(rows[0]) != 4 or rows[0][0] != "FX_HISTORY_V2":
+                return None
+            header, *body, footer = rows
+            if footer != ["FX_HISTORY_END"] or int(header[3]) != len(body):
+                return None
+            account = self.account_info()
+            if account is None or int(header[1]) != account.login:
+                return None
+            broker_date = datetime.strptime(header[2], "%Y.%m.%d").date()
+            return broker_date, body
+        except (OSError, ValueError):
+            return None
+
+    def history_report_date(self):
+        snapshot = self._read_history_snapshot()
+        return snapshot[0] if snapshot is not None else None
+
     def history_get(self):
-        rows = self._read_rows(self.common_files_dir / "fx_bridge_history.csv")
+        snapshot = self._read_history_snapshot()
+        if snapshot is None:
+            return None
         history = []
-        for row in rows:
-            if len(row) < 12:
-                continue
-            deal = SimpleNamespace(
-                ticket=int(float(row[0])),
-                symbol=row[1],
-                volume=float(row[2]),
-                type=int(float(row[3])),
-                price_open=float(row[4]),
-                price_close=float(row[5]),
-                sl=float(row[6] or 0.0),
-                tp=float(row[7] or 0.0),
-                profit=float(row[8] or 0.0),
-                open_time=row[9],
-                close_time=row[10],
-                comment=row[11],
-                magic_number=int(float(row[12])) if len(row) > 12 else 0
-            )
-            history.append(deal)
+        try:
+            for row in snapshot[1]:
+                if len(row) != 15:
+                    return None
+                deal = SimpleNamespace(
+                    ticket=int(float(row[0])),
+                    symbol=row[1],
+                    volume=float(row[2]),
+                    type=int(float(row[3])),
+                    price_open=float(row[4]),
+                    price_close=float(row[5]),
+                    sl=float(row[6] or 0.0),
+                    tp=float(row[7] or 0.0),
+                    profit=float(row[8]),
+                    open_time=row[9],
+                    close_time=row[10],
+                    comment=row[11],
+                    magic_number=int(float(row[12])),
+                    commission=float(row[13]),
+                    swap=float(row[14]),
+                )
+                history.append(deal)
+        except (ValueError, OverflowError):
+            return None
         return history
 
     def order_calc_margin(self, order_type, symbol, lot, price):

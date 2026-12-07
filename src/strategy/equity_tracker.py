@@ -162,10 +162,7 @@ def compute_position_size(
     # Convert risk amount to lots based on real dollar risk per lot
     raw_lots = risk_amount / price_per_lot
     if raw_lots < volume_min:
-        # If risk budget allows at least min lot safely within 1.5x risk budget:
-        if risk_amount >= (price_per_lot * volume_min * 0.70):
-            return volume_min
-        return 0.0  # Refuse trade if account equity cannot afford minimum lot risk
+        return 0.0  # The broker minimum exceeds the actual risk budget.
 
     # Round down to nearest volume_step
     if volume_step > 0:
