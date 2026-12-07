@@ -4,7 +4,6 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from dotenv import dotenv_values
 
 
 @dataclass(frozen=True)
@@ -151,6 +150,10 @@ _PROFILE_DEFAULTS = {
 
 
 def load_settings(env_path: str | Path = ".env") -> Settings:
+    # The offline desktop imports profile definitions without loading secrets or
+    # requiring python-dotenv. Only an explicit request to load settings needs it.
+    from dotenv import dotenv_values
+
     env_file = Path(env_path)
     values = {key: value for key, value in dotenv_values(env_file).items() if value is not None}
 
