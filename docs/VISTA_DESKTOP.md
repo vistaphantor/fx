@@ -40,3 +40,30 @@ Use a local CSV with these columns: `timestamp,timeframe,symbol,open,high,low,cl
 In your Windows clone of `vistaphantor/fx`, pull the latest `main` and double-click **Enable VistaAI Git Pull Install.cmd** once. This installs the app and opens it, and enables Git hooks for this checkout only. Subsequent successful pulls that advance local `main` to official `origin/main` automatically update the installed app and shortcut. A pull with nothing to update does not reinstall, and an already-open app is not restarted.
 
 This is opt-in: [Git repository hooks](https://git-scm.com/docs/githooks) are local configuration, so a new clone cannot silently enable them. Existing hooks and customized hook directories are left alone. The updater only extracts app files from the official tracked revision and leaves the previous version installed. It does not copy local credentials, logs or model files, and does not switch on live trading. To stop automatic updates, double-click **Disable VistaAI Git Pull Install.cmd**; the app and your data stay in place.
+
+
+### Paper release evidence
+
+Open **Release evidence** and choose **Try synthetic correction** to see the cutoff rule without a model. A source row published after the cutoff is invisible to the reader; a superseded or unverified row never supplies the answer. More than one eligible row is a conflict, even if the figures match. A rejected snapshot clears the previous result. You can also type **/figures** in Model & tools without loading any weights.
+
+Use **Open evidence JSON** only for a snapshot made by a trusted upstream release process. This app applies the cutoff and eligibility rules to that file's attestations; it does not independently authenticate the issuer, reclassify corrections, fetch a live release, or start a market or broker connection. Example data below is synthetic:
+
+```json
+{
+  "schema": "vista.release-evidence.v1",
+  "field": "headline",
+  "as_of": "2025-01-15T13:31:00Z",
+  "records": {
+    "A": {
+      "field": "headline",
+      "status": "live",
+      "value": "+0.4%",
+      "verified": true,
+      "source_id": "SYNTHETIC-release",
+      "available_at": "2025-01-15T13:30:00Z"
+    }
+  }
+}
+```
+
+The snapshot can contain rows A through D for `headline`, `core`, `jobs`, or `wages`; values are explicit signed percentages. Use offset-aware timestamps. The figure is rendered by rules and never rewritten by VistaAI, even when a model requested the report. There is no live trading, price prediction, or model deployment in this route.

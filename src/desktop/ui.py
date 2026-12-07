@@ -167,14 +167,17 @@ class App:
         bot = ttk.Frame(self.tabs, style="Workbench.TFrame", padding=(0, 12, 0, 0))
         model = ttk.Frame(self.tabs, style="Workbench.TFrame", padding=(0, 12, 0, 0))
         logs = ttk.Frame(self.tabs, style="Workbench.TFrame", padding=(0, 12, 0, 0))
+        release = ttk.Frame(self.tabs, style="Workbench.TFrame", padding=(0, 12, 0, 0))
         self.model_tab = model
         self.tabs.add(bot, text="01  Bot & journal")
         self.tabs.add(model, text="02  Model & tools")
-        self.tabs.add(logs, text="03  Bot log analysis")
+        self.tabs.add(release, text="03  Release evidence")
+        self.tabs.add(logs, text="04  Bot log analysis")
         self.tabs.enable_traversal()
         self._build_bot(bot)
         self._build_model(model)
         self._build_logs(logs)
+        self._build_release(release)
 
         footer = ttk.Frame(shell, style="Workbench.TFrame")
         footer.pack(fill="x", pady=(9, 0))
@@ -229,6 +232,36 @@ class App:
             ("net", "Paper net", 92, 74), ("note", "Notes", 290, 160),
         )
         self.journal = self._table(journal, columns, grow={"note"}, height=9)
+
+    def _build_release(self, parent: ttk.Frame) -> None:
+        panel = ttk.Frame(parent, style="Surface.TFrame", padding=(18, 14))
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="Release evidence", style="SurfaceHeading.TLabel").pack(anchor="w")
+        hint = ttk.Label(panel, style="SurfaceMuted.TLabel", wraplength=700,
+                         text="Read a trusted local snapshot at its stated cutoff. The source supplies its verification; "
+                              "this app does not certify it or fetch live releases. No model or broker is used.")
+        hint.pack(fill="x", pady=(5, 9))
+        self._wrap_on_resize(panel, hint, 40)
+        row = ttk.Frame(panel, style="Surface.TFrame")
+        row.pack(fill="x", pady=(0, 10))
+        self.open_release_button = ttk.Button(row, text="Open evidence JSON…", command=self._choose_release,
+                                              style="Accent.TButton")
+        self.open_release_button.pack(side="left")
+        self.release_demo_button = ttk.Button(row, text="Try synthetic correction", command=self._release_demo,
+                                              style="Workbench.TButton")
+        self.release_demo_button.pack(side="left", padx=8)
+        self.release_text = self._scroll_text(panel, height=7, font=BODY_FONT)
+        self._replace_text(self.release_text, "No release evidence selected.")
+
+    def _choose_release(self) -> None:
+        path = filedialog.askopenfilename(parent=self.root, title="Choose a trusted local release snapshot",
+                                          filetypes=[("Evidence JSON", "*.json")])
+        if path:
+            self._replace_text(self.release_text, "Checking the selected snapshot…")
+            self._submit("release", lambda: self.controller.select_release(path))
+
+    def _release_demo(self) -> None:
+        self._submit("release", self.controller.release_demo)
 
     def _build_model(self, parent: ttk.Frame) -> None:
         settings = ttk.Frame(parent, style="Surface.TFrame", padding=(15, 10))
@@ -434,6 +467,8 @@ class App:
         for control in (self.load_button, self.clear_button, self.tools_toggle):
             control.configure(state="disabled" if model_busy else "normal")
         self._sync_send()
+        for control in (self.open_release_button, self.release_demo_button):
+            control.configure(state="disabled" if self._busy & {"release", "ask"} else "normal")
         self.export_button.configure(state="normal" if self._trace_rows and "export" not in self._busy else "disabled")
         self.open_log_button.configure(state="disabled" if log_busy or "ask" in self._busy else "normal")
         for control in (self.refresh_log_button, self.filter_button, self.log_query_entry, self.ask_logs_button):
@@ -447,7 +482,7 @@ class App:
 
     @staticmethod
     def _is_explicit(prompt: str) -> bool:
-        return prompt.strip().partition(" ")[0].lower() in {"/logs", "/bot"}
+        return prompt.strip().partition(" ")[0].lower() in {"/logs", "/bot", "/figures"}
 
     def _sync_send(self) -> None:
         use_explicit_tool = self._is_explicit(self.prompt.get("1.0", "end-1c"))
@@ -627,8 +662,8 @@ class App:
 
     def _set_tools_explanation(self) -> None:
         self.tools_hint.configure(
-            text=("On: the model may request a read-only tool. /logs and /bot always work explicitly."
-                  if self.tools.get() else "Off: no automatic tools. /logs and /bot explicitly request a read-only report.")
+            text=("On: the model may request a read-only tool. /logs, /bot and /figures always work explicitly."
+                  if self.tools.get() else "Off: no automatic tools. /logs, /bot and /figures explicitly request a read-only report.")
         )
 
     def _ask_key(self, _event: tk.Event) -> str:
@@ -636,11 +671,11 @@ class App:
         return "break"
 
     def _ask(self) -> None:
-        if self._busy & {"load", "ask", "clear", "open_log"}:
+        if self._busy & {"load", "ask", "clear", "open_log", "release"}:
             return
         prompt = self.prompt.get("1.0", "end-1c").strip()
         if not self._bundle_loaded and not self._is_explicit(prompt):
-            self.chat_status.configure(text="Choose a local bundle, or enter /logs or /bot for a read-only report.")
+            self.chat_status.configure(text="Choose a local bundle, or enter /logs, /bot, or /figures for a read-only report.")
             return
         if not prompt:
             self.chat_status.configure(text="Enter a question to send.")
@@ -737,6 +772,8 @@ class App:
             if job == "open_log" and isinstance(result, Mapping):
                 self._log_selected = bool(result.get("source") or result.get("ready"))
             self._render_log(result)
+        elif job == "release":
+            self._replace_text(self.release_text, result.summary())
         elif job == "ask":
             answer = _string(result, "The local model returned no text.")
             self._append_chat("VistaAI", answer)
@@ -781,6 +818,9 @@ class App:
                 self.trace_status.configure(text=f"Exported to {Path(path).name}.")
 
     def _job_error(self, job: str, error: str) -> None:
+        if job == "release":
+            self._replace_text(self.release_text, "Evidence rejected. No previous figure remains active. " + error)
+            return
         if job in {"refresh", "demo", "journal", "replay"}:
             self.bot_status.configure(text="UNAVAILABLE", fg=BAD)
             self.bot_message.configure(text=error)

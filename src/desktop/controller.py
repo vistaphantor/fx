@@ -9,6 +9,7 @@ from threading import RLock
 from uuid import uuid4
 
 from .bot import BotLab
+from . import evidence as release
 from .logs import LogLab, redact
 from .model import LocalModel
 
@@ -23,8 +24,9 @@ LOG_CHECKS = {
 TOOLS = {
     "inspect_logs": "Summarize the user-selected local bot log",
     "bot_status": "Read current offline demo/paper journal status",
+    "release_evidence": "Read the selected local release snapshot without model interpretation",
 }
-_PREFIXES = {"/logs": "inspect_logs", "/bot": "bot_status"}
+_PREFIXES = {"/logs": "inspect_logs", "/bot": "bot_status", "/figures": "release_evidence"}
 
 
 def _timestamp() -> str:
@@ -64,6 +66,7 @@ class DesktopController:
         self.bot = bot if bot is not None else BotLab(self.data_dir)
         self.model = model if model is not None else LocalModel()
         self.log = LogLab()
+        self._release = release.ReleaseEvidence()
         self._model_ready = False
         self._turns: list[tuple[str, str]] = []
         self._trace = deque(maxlen=300)
@@ -84,6 +87,18 @@ class DesktopController:
 
     def set_log(self, path: str) -> dict:
         return self.log.select(path)
+
+    def select_release(self, path: str) -> release.ReleaseEvidence:
+        # Serialize against /figures; a failed new selection cannot reveal stale evidence.
+        with self._lock:
+            self._release = release.ReleaseEvidence()
+            self._release = release.from_file(path)
+            return self._release
+
+    def release_demo(self) -> release.ReleaseEvidence:
+        with self._lock:
+            self._release = release.demo()
+            return self._release
 
     def logs(self, query: str = "", level: str = "ALL") -> dict:
         return self.log.inspect(query, level)
@@ -110,6 +125,10 @@ class DesktopController:
                                        ensure_ascii=False, indent=2), encoding="utf-8")
 
     def _tool(self, name: str) -> dict:
+        if name == "release_evidence":
+            record = self._release
+            return {"ready": record.status == "ready", "summary": record.summary(),
+                    "status": record.status, "source_id": record.source_id, "example": record.example}
         if name == "inspect_logs":
             data = self.logs()
             priority = [r for r in data["rows"] if r["level"] in {"CRITICAL", "ERROR", "WARNING"}]
@@ -152,7 +171,7 @@ class DesktopController:
                 event("Routing", "started", {"origin": "model proposal", "allowlist": list(TOOLS)})
                 try:
                     raw = self.model.generate([("user", "Pick one read-only tool. Reply only JSON "
-                        '{"tool":"inspect_logs"}, {"tool":"bot_status"}, or {"tool":null}. Question: '
+                        '{"tool":"inspect_logs"}, {"tool":"bot_status"}, {"tool":"release_evidence"}, or {"tool":null}. Question: '
                         + redact(text[:180]))])
                     event("Tool request", "proposed", {"model_output": redact(raw[:500])})
                     tool = parse_tool_plan(raw)
@@ -162,7 +181,7 @@ class DesktopController:
                     event("Validation", "rejected", {"reason": redact(str(exc))[:210]})
                     tool = None
                     event("Answer", "withheld", {"reason": "No tool executed after invalid proposal"})
-                    return "The model did not produce a valid tool request. No tool ran. Try /logs or /bot to request a known tool directly."
+                    return "The model did not produce a valid tool request. No tool ran. Try /logs, /bot, or /figures to request a known tool directly."
 
             if tool is not None:
                 if explicit:
@@ -177,6 +196,9 @@ class DesktopController:
                     return "The selected source could not be inspected. No evidence was sent to the model."
                 event("Result", "available" if evidence.get("ready") else "unavailable", evidence)
                 summary = str(evidence.get("summary") or "The selected source reported no summary.")
+                if tool == "release_evidence":
+                    event("Answer", "tool report", {"model_used": False})
+                    return summary
                 findings = "; ".join(f"{x['category']}: {x['count']}" for x in evidence.get("findings", [])[:4])
                 measured = summary + (f" Findings: {findings}." if findings else "")
                 check = evidence.get("next_check") or ""
@@ -202,7 +224,7 @@ class DesktopController:
 
             if not self._model_ready:
                 event("Answer", "unavailable", {"reason": "No model bundle loaded"})
-                return "No local model is loaded. Choose a bundle to chat, or use /logs or /bot for a read-only report now."
+                return "No local model is loaded. Choose a bundle to chat, or use /logs, /bot, or /figures for a read-only report now."
 
             event("Generation", "started", {"uses_tool_result": False})
             try:
