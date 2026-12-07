@@ -1,15 +1,17 @@
 [CmdletBinding()]
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'VistaAI-FX'),
+    [string]$SourceDir = (Join-Path $PSScriptRoot '..'),
+    [string]$AppDir,
     [switch]$NoLaunch,
     [switch]$NoShortcut,
     [switch]$WithModelRuntime
 )
 
 $ErrorActionPreference = 'Stop'
-$source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$source = (Resolve-Path -LiteralPath $SourceDir).Path
 $install = [System.IO.Path]::GetFullPath($InstallDir)
-$app = Join-Path $install 'app'
+$app = if ($AppDir) { [IO.Path]::GetFullPath($AppDir) } else { Join-Path $install 'app' }
 $entry = Join-Path $app 'vista_desktop.py'
 $venv = Join-Path $install 'venv'
 $python = Join-Path $venv 'Scripts\python.exe'
@@ -18,6 +20,9 @@ $probe = 'import sys, tkinter; assert sys.version_info[:2] >= (3,11); print(sys.
 try {
     if (-not $env:LOCALAPPDATA) { throw 'Windows LOCALAPPDATA could not be resolved.' }
     if ([IO.Path]::GetPathRoot($install) -eq $install) { throw 'InstallDir must be a dedicated folder, not a drive root.' }
+    if (-not $app.StartsWith($install.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'AppDir must be inside the VistaAI FX install folder.'
+    }
     if ($app.TrimEnd('\') -ieq $source.TrimEnd('\')) { throw 'Run the installer from the repository or extracted installer folder, not the installed app.' }
     if (-not (Test-Path -LiteralPath $pythonw -PathType Leaf)) {
         if (Get-Command py.exe -ErrorAction SilentlyContinue) {

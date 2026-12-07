@@ -6,7 +6,9 @@ on:
     paths:
       - 'src/desktop/**'
       - 'vista_desktop.py'
-      - 'scripts/install-vista-desktop.ps1'
+      - 'scripts/*vista*desktop*.ps1'
+      - 'scripts/*vista*git*pull*.ps1'
+      - '*VistaAI*.cmd'
       - 'Install*.cmd'
       - 'tests/test_desktop*.py'
       - '.github/workflows/vista-desktop-windows.yml'
@@ -37,3 +39,6 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $desktop 'VistaAI FX.lnk'))) { throw 'Desktop shortcut missing' }
           & (Join-Path $target 'venv\Scripts\python.exe') (Join-Path $target 'app\vista_desktop.py') --smoke
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify opt-in Git pull updates and shortcut migration
+        shell: powershell
+        run: .\scripts\test-vista-git-pull.ps1

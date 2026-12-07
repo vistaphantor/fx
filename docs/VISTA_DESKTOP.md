@@ -34,3 +34,9 @@ Use a local CSV with these columns: `timestamp,timeframe,symbol,open,high,low,cl
 ## Repository checks
 
 `python vista_desktop.py --headless-smoke` checks controller wiring without a display or PyTorch. On Windows or a Linux machine with Tk and a running display, `python vista_desktop.py --smoke` opens and briefly exits the UI. Run `python -m pytest -q tests/test_desktop*.py` for offline tests.
+
+## Install from Git and update on pull
+
+In your Windows clone of `vistaphantor/fx`, pull the latest `main` and double-click **Enable VistaAI Git Pull Install.cmd** once. This installs the app and opens it, and enables Git hooks for this checkout only. Subsequent successful pulls that advance local `main` to official `origin/main` automatically update the installed app and shortcut. A pull with nothing to update does not reinstall, and an already-open app is not restarted.
+
+This is opt-in: [Git repository hooks](https://git-scm.com/docs/githooks) are local configuration, so a new clone cannot silently enable them. Existing hooks and customized hook directories are left alone. The updater only extracts app files from the official tracked revision and leaves the previous version installed. It does not copy local credentials, logs or model files, and does not switch on live trading. To stop automatic updates, double-click **Disable VistaAI Git Pull Install.cmd**; the app and your data stay in place.
