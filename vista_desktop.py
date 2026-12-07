@@ -24,7 +24,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.headless_smoke:
         phases = []
         result = controller.ask("/bot", tools=False, emit=phases.append)
-        print(json.dumps({"integration": "ok", "bot": controller.run_demo()["status"],
+        figure = controller.release_demo()
+        figure_result = controller.ask("/figures", tools=False, emit=lambda event: None)
+        if figure.value != "+0.4%" or not figure.example or "+0.7%" in figure_result:
+            raise RuntimeError("The offline example did not select the as-of correction.")
+        print(json.dumps({"release_evidence": figure_result, "integration": "ok", "bot": controller.run_demo()["status"],
                           "tool_phases": [p["phase"] for p in phases], "result": result}))
         return 0
 

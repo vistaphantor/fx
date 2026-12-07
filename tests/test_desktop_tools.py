@@ -111,3 +111,81 @@ def test_log_tail_supports_utf16_and_structured_json_without_leaking(tmp_path):
     result = lab.inspect()
     assert result["rows"][0]["message"] == "order reject"
     assert "hidden" not in json.dumps(result)
+
+
+def _release_record(value="+0.4%", *, at="2025-01-15T08:30:00-05:00", status="live", verified=True):
+    return {"field": "headline", "value": value, "status": status, "verified": verified,
+            "source_id": "release-508", "available_at": at}
+
+
+def _snapshot(**records):
+    return {"schema": "vista.release-evidence.v1", "field": "headline",
+            "as_of": "2025-01-15T13:31:00Z", "records": records}
+
+
+def test_release_reader_as_of_correction_and_no_model(tmp_path):
+    model = FakeModel()
+    controller = DesktopController(tmp_path, model=model)
+    assert "No release evidence selected" in controller.ask("/figures", tools=False, emit=lambda e: None)
+    assert controller.set_bundle("unit-mock")["ok"]
+    snapshot = _snapshot(A=_release_record("+0.2%", status="prior"),
+                         B=_release_record(),
+                         C=_release_record("+0.7%", at="2025-01-15T13:31:01Z"),
+                         D=_release_record("+0.8%", verified=False))
+    source = tmp_path / "release.json"
+    source.write_text(json.dumps(snapshot), encoding="utf-8")
+    evidence = controller.select_release(str(source))
+    assert evidence.value == "+0.4%" and evidence.slot == "B"
+    assert evidence.available_at == "2025-01-15T13:30:00Z"
+    phases = []
+    result = controller.ask("/figures", tools=True, emit=phases.append)
+    assert "source snapshot attestation" in result
+    assert "+0.4%" in result and "+0.7%" not in result and "+0.8%" not in result
+    assert not model.requests and not any(p["phase"] == "Generation" for p in phases)
+
+
+def test_release_reader_missing_conflicting_and_cutoff_rules():
+    from src.desktop import evidence
+    before = _snapshot(A=_release_record(at="2025-01-15T13:31:01Z"))
+    assert evidence.resolve(before).status == "unavailable"
+    at_cutoff = _snapshot(A=_release_record(at="2025-01-15T13:31:00Z"))
+    assert evidence.resolve(at_cutoff).status == "ready"
+    conflict = _snapshot(A=_release_record(), B=_release_record("+0.5%"))
+    result = evidence.resolve(conflict)
+    assert result.value is None and result.status == "conflict" and "+0.5%" not in result.summary()
+    assert evidence.demo().example and "Synthetic example" in evidence.demo().summary()
+
+
+@pytest.mark.parametrize("invalid", [
+    {"value": "+0.4"}, {"verified": 1}, {"field": ["headline"]},
+    {"available_at": "2025-01-15T13:30:00"}, {"source_id": "file:///etc/passwd"},
+])
+def test_release_reader_rejects_unbounded_or_wrong_fields(invalid):
+    from src.desktop import evidence
+    with pytest.raises(ValueError):
+        evidence.resolve(_snapshot(A={**_release_record(), **invalid}))
+
+
+def test_release_replaces_state_even_when_invalid(tmp_path):
+    model = FakeModel()
+    controller = DesktopController(tmp_path, model=model)
+    controller.release_demo()
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"schema":"vista.release-evidence.v1","schema":"duplicate"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate"):
+        controller.select_release(str(bad))
+    assert "No release evidence selected" in controller.ask("/figures", tools=False, emit=lambda e: None)
+    bad.write_bytes(b" " * 8193)
+    with pytest.raises(ValueError, match="8 KiB"):
+        controller.select_release(str(bad))
+
+
+def test_model_may_request_evidence_but_cannot_change_it_or_choose_file(tmp_path):
+    model = FakeModel(['{"tool":"release_evidence"}'])
+    controller = DesktopController(tmp_path, model=model)
+    controller.release_demo()
+    controller.set_bundle("unit-mock")
+    assert "+0.4%" in controller.ask("What is the figure?", tools=True, emit=lambda e: None)
+    assert len(model.requests) == 1  # Routing only, no generation over values.
+    with pytest.raises(ValueError):
+        parse_tool_plan('{"tool":"release_evidence","path":"outside.json"}')
